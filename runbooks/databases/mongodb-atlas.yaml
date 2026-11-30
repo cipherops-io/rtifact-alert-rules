@@ -7,11 +7,15 @@ tech_stack: mongodb-atlas
 version: '1.2'
 description: |
   Reviewed v1 runbooks for the eleven user-supplied MongoDB Atlas rules. Scope: authenticated
-  Atlas webhook plus the existing MongoDB Atlas and MongoDB Database connector actions ONLY.
-  No VictoriaMetrics/VictoriaLogs, time-series API, project-events API, currentOp, serverStatus,
-  new/custom tool is required. The existing MongoDB Logs action is now used conditionally as a bounded recent-process diagnostic. Database statistics are current snapshots,
-  not the excluded continuous metrics integration. Performance Advisor findings are allowed
-  only when actually returned by the existing connector; no standalone log retrieval is used.
+  Atlas webhook plus the MongoDB Atlas and MongoDB Database connector actions ONLY.
+  No VictoriaMetrics/VictoriaLogs, currentOp or serverStatus is used. Since RTI-1556 the Atlas
+  connector also reads per-server time series (get_process_measurements, get_disk_measurements),
+  the server list with roles (list_processes, list_process_disks) and the project activity feed
+  (list_project_events): every entry now measures the alerted host before vs during the alert
+  and checks what changed (cluster updates, maintenance, autoscaling, elections, restarts) —
+  the RCA must use those numbers and timestamps instead of asking for them. Database statistics
+  are current snapshots. The MongoDB Logs action is a bounded recent-process diagnostic.
+  Performance Advisor findings are allowed only when actually returned by the connector.
 
   SAFETY CONTRACT: use mongodb-atlas-v1.runtime-policy.yaml in the host executor. It is an
   implementation specification, not an automatically enforced MongoDB/MCP option. The existing
@@ -37,9 +41,10 @@ description: |
   source timestamps and scope; never label fetch time as sample time.
 
   Evidence rule: separate provider-reported symptom, observed configuration, candidate
-  contributor, missing evidence and application impact. No historical trend, cause, election
-  story, maintenance event, disk growth, per-client usage or guaranteed index benefit may be
-  inferred from missing data or metadata alone. UNKNOWN/partial RCA is a successful safe outcome.
+  contributor, missing evidence and application impact. Trends, elections, maintenance and disk
+  growth come from the measurement and project-event reads, never from missing data or metadata
+  alone; per-client usage and guaranteed index benefit are never inferred. When a read was NOT
+  RUN or failed, say which one. UNKNOWN/partial RCA is a successful safe outcome.
   Remediation entries are manual review recommendations only: empty tool_id must never dispatch.
   P1 owner escalation happens BEFORE optional enrichment, not after a long investigation.
 
@@ -64,6 +69,11 @@ available_tools:
   - mcp.mongodb-atlas.list_alerts - OPEN/TRACKING/CLOSED pages; not a health probe
   - mcp.mongodb-atlas.inspect_cluster - control-plane configuration, not live health
   - mcp.mongodb-atlas.get_performance_advisor - only sections actually returned by this wrapper
+  - mcp.mongodb-atlas.list_processes - every mongod/mongos in the project with its CURRENT role
+  - mcp.mongodb-atlas.get_process_measurements - one server's time series (CPU, memory, cache, ops, oplog...)
+  - mcp.mongodb-atlas.list_process_disks - the server's disk partition name for get_disk_measurements
+  - mcp.mongodb-atlas.get_disk_measurements - one partition's space / IOPS / latency time series
+  - mcp.mongodb-atlas.list_project_events - Atlas activity feed (updates, maintenance, autoscaling, elections, restarts)
   - mcp.mongodb-database.list_databases - bounded discovery via verified cluster binding
   - mcp.mongodb-database.list_collections - bounded discovery via verified cluster binding
   - mcp.mongodb-database.db_stats - current database storage snapshot
@@ -360,6 +370,108 @@ explain_find:
       filter: $observedFilter
       verbosity: queryPlanner
     timeout: 10
+server_role: &atlas_server_role
+  tool_id: mcp.mongodb-atlas.list_processes
+  description: |-
+    Every mongod/mongos in the project with its CURRENT role. Find the row whose id equals the
+    alert host ($host, hostname:port) and say whether it is REPLICA_PRIMARY, REPLICA_SECONDARY or
+    a mongos (SHARD_MONGOS). The role is as of now, not the alert time: if the project events
+    show an election after the alert, say the role may have changed. Never infer the role from
+    hostname ordinals.
+  params:
+    arguments:
+      projectId: $groupId
+      itemsPerPage: 100
+      pageNum: 1
+    timeout: 20
+    rows: "results[*]"
+    max_rows: 25
+    summary_chars: 2500
+    fields:
+      - "id=id"
+      - "role=typeName"
+      - "replica_set=replicaSetName"
+      - "version=version"
+      - "last_ping=lastPing"
+cluster_events: &atlas_cluster_events
+  tool_id: mcp.mongodb-atlas.list_project_events
+  description: |-
+    The Atlas activity feed for this cluster (25 events). Compare each event's `created` with
+    the alert's `created` from step 1; do not assume the order of the rows. Change events from
+    about 2 hours before to 1 hour after the alert — CLUSTER_UPDATE_STARTED/COMPLETED,
+    maintenance, COMPUTE_AUTO_SCALE_* / DISK_AUTO_SCALE_*, PRIMARY_ELECTED, NO_PRIMARY,
+    HOST_DOWN, CLUSTER_INSTANCE_RESTARTED, CLUSTER_MONGOS_IS_MISSING — are trigger candidates:
+    name the event type and time, and say whether it started BEFORE the metric moved. Events
+    outside that window are background only. If every event shown is newer than the alert, the
+    page did not reach back far enough: say the earlier history was not read. A read that
+    covers the window and shows no change event is evidence that no Atlas-side operation
+    triggered the alert.
+  params:
+    arguments:
+      projectId: $groupId
+      clusterNames: [$cluster]
+      itemsPerPage: 25
+      pageNum: 1
+    timeout: 20
+    rows: "results[*]"
+    max_rows: 25
+    summary_chars: 3500
+    fields:
+      - "type=eventTypeName"
+      - "created=created"
+      - "host=hostname"
+      - "port=port"
+      - "replica_set=replicaSetName"
+      - "shard=shardName"
+server_disk: &atlas_server_disk
+  tool_id: mcp.mongodb-atlas.list_process_disks
+  description: |-
+    The alert host's disk partitions. A single partition is bound as $atlas_partition for the
+    disk-measurement call; with several, that call is NOT RUN (no guessing between disks).
+  params:
+    arguments:
+      projectId: $groupId
+      processId: $host
+    timeout: 20
+    rows: "results[*]"
+    max_rows: 5
+    fields:
+      - "partition=partitionName"
+    bind:
+      atlas_partition: {from: "results", pick: "partitionName"}
+disk_trend: &atlas_disk_trend
+  tool_id: mcp.mongodb-atlas.get_disk_measurements
+  description: |-
+    The alert host's data partition over the last 9 hours at 1-hour averages. Each row: metric,
+    units, `from` = time of the first point, `points` = values oldest -> newest, one per hour (a
+    missing point is skipped). The space-used slope gives the growth rate; latency and queue
+    depth show whether the disk is also slow (an IOPS limit), which is a separate problem from
+    space. Windows end at the time of this investigation: if `from` is later than the alert,
+    the alert is outside the window — say so.
+  params:
+    arguments:
+      projectId: $groupId
+      processId: $host
+      partitionName: $atlas_partition
+      metrics:
+        - DISK_PARTITION_SPACE_PERCENT_USED
+        - DISK_PARTITION_SPACE_USED
+        - DISK_PARTITION_SPACE_FREE
+        - DISK_PARTITION_IOPS_TOTAL
+        - DISK_PARTITION_LATENCY_READ
+        - DISK_PARTITION_LATENCY_WRITE
+        - DISK_QUEUE_DEPTH
+      granularity: PT1H
+      period: PT9H
+    timeout: 30
+    rows: "measurements[*]"
+    max_rows: 10
+    summary_chars: 3000
+    fields: &atlas_series_fields
+      - "metric=name"
+      - "units=units"
+      - "from=dataPoints[0].timestamp"
+      - "points=dataPoints[*].value"
 common_alerts:
   - name: MongoAtlasMemoryUsageHigh
     patterns:
@@ -417,8 +529,9 @@ common_alerts:
         description: |-
           Use returned provider/region, tier and effective tier/autoscaling fields. Compute autoscaling
           disabled or an explicitly reached configured max is a capacity constraint, not a root cause.
-          Do not claim memory exhaustion, swapping, a connection surge or a full working set from this
-          single alert. Related CPU/connections alerts are concurrent symptoms, not causal proof.
+          Claim memory exhaustion, swapping, a connection surge or a full working set only from the
+          host measurements in the next step, never from this alert alone. Related CPU/connections
+          alerts are concurrent symptoms, not causal proof.
         tool_calls:
           - tool_id: mcp.mongodb-atlas.inspect_cluster
             description: |-
@@ -449,11 +562,95 @@ common_alerts:
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
       - step: 3
+        title: Measure memory, cache and swap on the alerted host before vs during the alert, and check what changed
+        description: |-
+          The alert metric SYSTEM_MEMORY_PERCENT_USED is not a measurement name: compute it from the
+          points as SYSTEM_MEMORY_USED / (SYSTEM_MEMORY_USED + SYSTEM_MEMORY_AVAILABLE) and quote both raw
+          values with their units. Report the host's role from list_processes. Interpret: (a) memory high
+          and flat for hours, CACHE_FILL_RATIO steady, SWAP_USAGE_USED 0 and no rise in
+          EXTRA_INFO_PAGE_FAULTS => the normal steady state of a busy mongod (the WiredTiger cache plus
+          the filesystem cache deliberately use most of the RAM), not memory exhaustion — say so. (b) a
+          sharp change that lines up with a CLUSTER_UPDATE_*, maintenance, autoscaling or restart event =>
+          a transient effect of that Atlas operation (e.g. memory drops when the process restarts during
+          an update); name the event and its times and whether memory recovered after it. (c)
+          SWAP_USAGE_USED above 0 and rising, or EXTRA_INFO_PAGE_FAULTS rising while CACHE_FILL_RATIO is
+          ~95% or more and DIRTY_FILL_RATIO above ~5% => the working set no longer fits in RAM (real
+          memory pressure); name the numbers. (d) CONNECTIONS rising sharply with memory => per-connection
+          memory; cross-check a connections alert. (e) MEMORY_RESIDENT climbing while cache fill is flat
+          => mongod memory outside the cache (large in-memory sorts or aggregations); check Performance
+          Advisor in the next step.
+        tool_calls:
+          - *atlas_server_role
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The alerted host over the last 45 minutes at 5-minute points: before vs during the alert. Each
+              row: metric, units, `from` = time of the first point, `points` = values oldest -> newest at the
+              call's granularity (a missing point is skipped, so a row with fewer points cannot be mapped to
+              exact times). Windows end at the time of this investigation, which normally runs minutes after
+              the alert: if `from` is later than the alert's `created`, the alert is outside the window — say
+              so instead of reading the numbers as the incident. NOT RUN (no host on the alert) means host
+              metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - SYSTEM_MEMORY_USED
+                  - SYSTEM_MEMORY_AVAILABLE
+                  - SWAP_USAGE_USED
+                  - MEMORY_RESIDENT
+                  - CACHE_FILL_RATIO
+                  - DIRTY_FILL_RATIO
+                  - CACHE_USED_BYTES
+                  - EXTRA_INFO_PAGE_FAULTS
+                  - CONNECTIONS
+                  - PROCESS_NORMALIZED_CPU_USER
+                granularity: PT5M
+                period: PT45M
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The same host over the last 8 hours at 1-hour averages: a sudden change, a slow climb, or a
+              level that was always this high. Hourly averages flatten short spikes; use the 5-minute call for
+              the onset. Each row: metric, units, `from` = time of the first point, `points` = values oldest
+              -> newest at the call's granularity (a missing point is skipped, so a row with fewer points
+              cannot be mapped to exact times). Windows end at the time of this investigation, which normally
+              runs minutes after the alert: if `from` is later than the alert's `created`, the alert is
+              outside the window — say so instead of reading the numbers as the incident. NOT RUN (no host on
+              the alert) means host metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - SYSTEM_MEMORY_USED
+                  - SYSTEM_MEMORY_AVAILABLE
+                  - SWAP_USAGE_USED
+                  - MEMORY_RESIDENT
+                  - CACHE_FILL_RATIO
+                  - DIRTY_FILL_RATIO
+                  - CACHE_USED_BYTES
+                  - EXTRA_INFO_PAGE_FAULTS
+                  - CONNECTIONS
+                  - PROCESS_NORMALIZED_CPU_USER
+                granularity: PT1H
+                period: PT8H
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - *atlas_cluster_events
+      - step: 4
         title: Look for candidate query or index contributors only when useful
         description: |-
           When relevant, use the existing Performance Advisor response. A high-cost query or index
-          recommendation is an optimization finding; without memory/caching history its contribution
-          to this host's memory alert is unconfirmed. Empty/unavailable Advisor does not prove that the
+          recommendation is an optimization finding; its contribution to this host's memory alert is
+          confirmed only if the measurements show cache/page-fault pressure rising with that workload. Empty/unavailable Advisor does not prove that the
           dataset has outgrown RAM. If an authorized namespace is returned, compare existing indexes.
           Do not fetch all database sizes as a proxy for RAM. Schema sampling/explain are allowed only after Advisor identifies an exact namespace and executable query hypothesis.
         tool_calls:
@@ -506,14 +703,13 @@ common_alerts:
                 database: $database
                 collection: $collection
               timeout: 10
-      - step: 4
+      - step: 5
         title: Inspect recent mongod evidence for memory/cache/query symptoms
         description: If the verified database binding is reachable, inspect one bounded recent mongod log
           snapshot. Look only for returned evidence such as WiredTiger/cache/eviction warnings, slow
           operations, storage pressure, restarts, or network errors. Do not treat missing messages as proof
           those conditions were absent, and do not attribute entries to the alerted host unless the result
-          identifies it. This step can support a hypothesis but cannot replace memory/cache time-series
-          metrics.
+          identifies it. This step supports the host measurements; it does not replace them.
         tool_calls:
           - tool_id: mcp.mongodb-database.mongodb_logs
             description: CONDITIONAL. Read at most the most recent 50 entries from the mongod process selected
@@ -529,7 +725,7 @@ common_alerts:
                 type: global
                 limit: 50
               timeout: 10
-      - step: 5
+      - step: 6
         title: Validate one evidenced query/index hypothesis with schema and query planner
         description: Only if Advisor returned an exact namespace and an executable FIND filter, optionally
           sample that collection's structure and inspect the queryPlanner plan. Use the schema only to verify
@@ -574,8 +770,9 @@ common_alerts:
         tool_id: ''
         requires_approval: true
       - action: review_capacity
-        description: Have the DB owner verify real memory/cache/swap history and capacity/autoscaling
-          constraints in Atlas before selecting a tier change.
+        description: Change the tier only if the host measurements show sustained pressure outside Atlas
+          operations (swap in use, page faults rising, cache full for hours). A spike that lined up with a
+          cluster update, maintenance or autoscaling event cleared with it and needs no tier change.
         tool_id: ''
         requires_approval: true
     escalation: P2 DB owner; involve service owner for an evidenced query candidate. Raise urgency for
@@ -589,8 +786,8 @@ common_alerts:
         For customer-impacting alerts, ask the owning team to confirm application recovery separately.
 
         Keep the final report and evidence references even when the cause is not established.'
-      - Report root cause as not established when only the memory alert and static capacity settings are
-        available.
+      - Report root cause as not established only when the host measurements and project events were not
+        read or do not explain the alert; otherwise name the cause with its numbers and timestamps.
   - name: MongoAtlasCPUUserHigh
     patterns:
       - 'System: CPU (User) % above 90'
@@ -680,6 +877,85 @@ common_alerts:
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
       - step: 3
+        title: Measure CPU and its drivers on the alerted host before vs during the alert, and check what changed
+        description: |-
+          Interpret: (a) PROCESS_NORMALIZED_CPU_USER rising together with OPCOUNTER_* or CONNECTIONS =>
+          more traffic; name which operation type rose and when. (b) CPU rising while operation counts
+          stay flat and QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED is high or rising => inefficient
+          queries / a missing index; Performance Advisor (next step) names them. (c)
+          SYSTEM_NORMALIZED_CPU_STEAL high (above ~10%) => the VM is losing CPU to its host: the tier is
+          too small for the load (common on M10/M20). (d) SYSTEM_NORMALIZED_CPU_IOWAIT high => CPU is
+          waiting on disk; check disk latency. (e) a change that lines up with an update, maintenance,
+          autoscaling or election event => that operation (an index build, initial sync, or a new primary
+          taking all the traffic). (f) OP_EXECUTION_TIME_READS rising with CPU => the CPU pressure is
+          slowing queries (impact). Report the host's role (list_processes).
+        tool_calls:
+          - *atlas_server_role
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The alerted host over the last 45 minutes at 5-minute points: before vs during the alert. Each
+              row: metric, units, `from` = time of the first point, `points` = values oldest -> newest at the
+              call's granularity (a missing point is skipped, so a row with fewer points cannot be mapped to
+              exact times). Windows end at the time of this investigation, which normally runs minutes after
+              the alert: if `from` is later than the alert's `created`, the alert is outside the window — say
+              so instead of reading the numbers as the incident. NOT RUN (no host on the alert) means host
+              metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - SYSTEM_NORMALIZED_CPU_USER
+                  - SYSTEM_NORMALIZED_CPU_STEAL
+                  - SYSTEM_NORMALIZED_CPU_IOWAIT
+                  - CONNECTIONS
+                  - OPCOUNTER_QUERY
+                  - OPCOUNTER_UPDATE
+                  - OPCOUNTER_INSERT
+                  - QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED
+                  - OP_EXECUTION_TIME_READS
+                granularity: PT5M
+                period: PT45M
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The same host over the last 8 hours at 1-hour averages: a sudden change, a slow climb, or a
+              level that was always this high. Hourly averages flatten short spikes; use the 5-minute call for
+              the onset. Each row: metric, units, `from` = time of the first point, `points` = values oldest
+              -> newest at the call's granularity (a missing point is skipped, so a row with fewer points
+              cannot be mapped to exact times). Windows end at the time of this investigation, which normally
+              runs minutes after the alert: if `from` is later than the alert's `created`, the alert is
+              outside the window — say so instead of reading the numbers as the incident. NOT RUN (no host on
+              the alert) means host metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - SYSTEM_NORMALIZED_CPU_USER
+                  - SYSTEM_NORMALIZED_CPU_STEAL
+                  - SYSTEM_NORMALIZED_CPU_IOWAIT
+                  - CONNECTIONS
+                  - OPCOUNTER_QUERY
+                  - OPCOUNTER_UPDATE
+                  - OPCOUNTER_INSERT
+                  - QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED
+                  - OP_EXECUTION_TIME_READS
+                granularity: PT1H
+                period: PT8H
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - *atlas_cluster_events
+      - step: 4
         title: Identify query inefficiency candidates and inspect their indexes
         description: |-
           Call Performance Advisor once if budget permits. Report observed namespace, query-shape
@@ -739,7 +1015,7 @@ common_alerts:
                 database: $database
                 collection: $collection
               timeout: 10
-      - step: 4
+      - step: 5
         title: Inspect recent mongod evidence for CPU/query symptoms
         description: When the same-cluster database binding is reachable, inspect one bounded recent mongod
           log snapshot for returned slow-operation, query, storage, replication, or network messages. Use only
@@ -761,7 +1037,7 @@ common_alerts:
                 type: global
                 limit: 50
               timeout: 10
-      - step: 5
+      - step: 6
         title: Validate one hot-query hypothesis without executing it
         description: Only after Advisor identifies an exact namespace and an executable FIND predicate,
           compare sampled field structure and the current queryPlanner plan. Schema sampling is capped at 10
@@ -879,9 +1155,7 @@ common_alerts:
           UPDATING does not prove planned maintenance; IDLE does not exclude maintenance or node trouble.
           Configured electable node count is not live member health or verified election quorum. Other
           host-down alerts strengthen availability concern but do not prove a network partition or
-          failed majority. The available tools cannot verify current primary identity, member reachability,
-          election history or exactly which clients failed. Skip database calls other than the explicitly
-          gated one-shot recent-log exception in the next step; skip Advisor and repeated connection
+          failed majority. list_processes (next step) shows the current primary and the project events show the election, host-down and restart history; no tool shows exactly which clients failed. Skip database calls other than the explicitly gated one-shot recent-log exception in the log step; skip Advisor and repeated connection
           attempts. A database driver server-selection error would not identify the cause.
         tool_calls:
           - tool_id: mcp.mongodb-atlas.inspect_cluster
@@ -913,6 +1187,50 @@ common_alerts:
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
       - step: 3
+        title: Reconstruct the failover from Atlas events and the current server roles
+        description: |-
+          These are Atlas control-plane reads: they do not connect to the database, so they are safe while
+          there is no primary. Read the project events first; NO_PRIMARY, PRIMARY_ELECTED, HOST_DOWN,
+          CLUSTER_INSTANCE_RESTARTED, CLUSTER_UPDATE_* and maintenance events with their times tell the
+          story. Interpret: (a) an update, maintenance or autoscaling event just before => a planned
+          failover; report when PRIMARY_ELECTED followed and how long there was no primary. (b) HOST_DOWN
+          or CLUSTER_INSTANCE_RESTARTED on the old primary with no planned operation => a problem on that
+          server; quote its CPU/memory/restarts from the host metrics just before. (c) list_processes now
+          shows a REPLICA_PRIMARY => recovered; name the new primary. No REPLICA_PRIMARY row => still no
+          primary: keep it P1. (d) RESTARTS_IN_LAST_HOUR above 0 on the alert host confirms a restart of
+          that process.
+        tool_calls:
+          - *atlas_server_role
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The alerted host over the last 45 minutes at 5-minute points: before vs during the alert. Each
+              row: metric, units, `from` = time of the first point, `points` = values oldest -> newest at the
+              call's granularity (a missing point is skipped, so a row with fewer points cannot be mapped to
+              exact times). Windows end at the time of this investigation, which normally runs minutes after
+              the alert: if `from` is later than the alert's `created`, the alert is outside the window — say
+              so instead of reading the numbers as the incident. NOT RUN (no host on the alert) means host
+              metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - RESTARTS_IN_LAST_HOUR
+                  - CONNECTIONS
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - SYSTEM_MEMORY_USED
+                  - SYSTEM_MEMORY_AVAILABLE
+                  - SYSTEM_NORMALIZED_CPU_IOWAIT
+                  - SWAP_USAGE_USED
+                granularity: PT5M
+                period: PT45M
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - *atlas_cluster_events
+      - step: 4
         title: Optionally inspect one recent mongod log buffer after P1 escalation
         description: After owner escalation, and only when an already-verified same-cluster database
           connection can answer without connection probing, make at most one no-retry recent-log call.
@@ -1049,6 +1367,82 @@ common_alerts:
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
       - step: 3
+        title: Measure the oplog window and write volume before vs during the alert, and check what changed
+        description: |-
+          OPLOG_MASTER_TIME is the oplog window (the alert metric) and OPLOG_RATE_GB_PER_HOUR is how fast
+          the oplog is written. Interpret: (a) the window falling while OPLOG_RATE_GB_PER_HOUR rose => a
+          write burst is cycling the fixed-size oplog faster; name which counter rose (OPCOUNTER_INSERT /
+          _UPDATE / _DELETE, DOCUMENT_METRICS_*). Usually transient; if it is a recurring batch job, size
+          the oplog for it. (b) the window low with a flat rate for hours => the oplog is too small for
+          normal traffic (configuration, not an incident). (c) OPCOUNTER_TTL_DELETED or
+          DOCUMENT_METRICS_DELETED spiking => a TTL or bulk delete job. (d) an update, resize or
+          autoscaling event around the alert => it may have changed the oplog size or the write pattern;
+          name it. Report which server the alert is on (list_processes role).
+        tool_calls:
+          - *atlas_server_role
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The alerted host over the last 45 minutes at 5-minute points: before vs during the alert. Each
+              row: metric, units, `from` = time of the first point, `points` = values oldest -> newest at the
+              call's granularity (a missing point is skipped, so a row with fewer points cannot be mapped to
+              exact times). Windows end at the time of this investigation, which normally runs minutes after
+              the alert: if `from` is later than the alert's `created`, the alert is outside the window — say
+              so instead of reading the numbers as the incident. NOT RUN (no host on the alert) means host
+              metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - OPLOG_MASTER_TIME
+                  - OPLOG_RATE_GB_PER_HOUR
+                  - OPCOUNTER_INSERT
+                  - OPCOUNTER_UPDATE
+                  - OPCOUNTER_DELETE
+                  - OPCOUNTER_TTL_DELETED
+                  - DOCUMENT_METRICS_INSERTED
+                  - DOCUMENT_METRICS_UPDATED
+                  - DOCUMENT_METRICS_DELETED
+                granularity: PT5M
+                period: PT45M
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The same host over the last 8 hours at 1-hour averages: a sudden change, a slow climb, or a
+              level that was always this high. Hourly averages flatten short spikes; use the 5-minute call for
+              the onset. Each row: metric, units, `from` = time of the first point, `points` = values oldest
+              -> newest at the call's granularity (a missing point is skipped, so a row with fewer points
+              cannot be mapped to exact times). Windows end at the time of this investigation, which normally
+              runs minutes after the alert: if `from` is later than the alert's `created`, the alert is
+              outside the window — say so instead of reading the numbers as the incident. NOT RUN (no host on
+              the alert) means host metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - OPLOG_MASTER_TIME
+                  - OPLOG_RATE_GB_PER_HOUR
+                  - OPCOUNTER_INSERT
+                  - OPCOUNTER_UPDATE
+                  - OPCOUNTER_DELETE
+                  - OPCOUNTER_TTL_DELETED
+                  - DOCUMENT_METRICS_INSERTED
+                  - DOCUMENT_METRICS_UPDATED
+                  - DOCUMENT_METRICS_DELETED
+                granularity: PT1H
+                period: PT8H
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - *atlas_cluster_events
+      - step: 4
         title: Inspect recent replication-related mongod messages
         description: Use one bounded recent log snapshot only when the database binding is reachable. Returned
           replication, heartbeat, rollback, initial-sync, storage or network messages may support a
@@ -1145,13 +1539,11 @@ common_alerts:
       - step: 2
         title: Assess storage configuration without adding load
         description: |-
-          Notify the DB owner first. Use inspect_cluster and available same-cluster alerts only.
-          Do not run database/collection enumeration, db_stats, schema sampling, explain or index work
+          Notify the DB owner first. Use Atlas control-plane reads only (inspect_cluster, alerts, the next step's measurements and events). Do not run database/collection enumeration, db_stats, schema sampling, explain or index work
           while write blocking is active or its recovery is unverified. A once-per-occurrence alert's
           absence from OPEN does not mean writes were unblocked. A newer authenticated writes-unblocked
           event or owner-confirmed recovery is stronger evidence of write-mode recovery; distinguish
-          it from closure of a disk-percentage alert. Current stateName and enabled disk autoscaling do
-          not identify whether a resize occurred, is stalled or has reached a limit.
+          it from closure of a disk-percentage alert. Current stateName and enabled disk autoscaling do not identify whether a resize occurred, is stalled or has reached a limit; the DISK_AUTO_SCALE_* project events in the next step do.
         tool_calls:
           - tool_id: mcp.mongodb-atlas.inspect_cluster
             description: |-
@@ -1182,6 +1574,50 @@ common_alerts:
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
       - step: 3
+        title: Measure the disk and write load from Atlas, and check autoscaling events
+        description: |-
+          These are Atlas control-plane reads: they add no load to the database, so they are allowed while
+          writes are blocked. Interpret: (a) DISK_PARTITION_SPACE_PERCENT_USED near 100% and rising over
+          the hourly points => the disk filled; the slope is the growth rate. Name the biggest writer from
+          OPCOUNTER_INSERT / DOCUMENT_METRICS_INSERTED / OPLOG_RATE_GB_PER_HOUR. (b) DISK_AUTO_SCALE_*
+          events: initiated and completed => recovery in progress or done; initiated then failed, or none
+          while disk autoscaling is enabled => autoscaling did not help (e.g. already at its maximum):
+          escalate. (c) TICKETS_AVAILABLE_WRITE near 0 with GLOBAL_LOCK_CURRENT_QUEUE_WRITERS high =>
+          writes are queued behind the block.
+        tool_calls:
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The alerted host over the last 45 minutes at 5-minute points: before vs during the alert. Each
+              row: metric, units, `from` = time of the first point, `points` = values oldest -> newest at the
+              call's granularity (a missing point is skipped, so a row with fewer points cannot be mapped to
+              exact times). Windows end at the time of this investigation, which normally runs minutes after
+              the alert: if `from` is later than the alert's `created`, the alert is outside the window — say
+              so instead of reading the numbers as the incident. NOT RUN (no host on the alert) means host
+              metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - TICKETS_AVAILABLE_WRITE
+                  - GLOBAL_LOCK_CURRENT_QUEUE_WRITERS
+                  - OP_EXECUTION_TIME_WRITES
+                  - OPCOUNTER_INSERT
+                  - OPCOUNTER_UPDATE
+                  - DOCUMENT_METRICS_INSERTED
+                  - OPLOG_RATE_GB_PER_HOUR
+                  - DB_STORAGE_TOTAL
+                granularity: PT5M
+                period: PT45M
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - *atlas_server_disk
+          - *atlas_disk_trend
+          - *atlas_cluster_events
+      - step: 4
         title: Optionally inspect recent storage-engine messages after immediate escalation
         description: After the write-blocking incident has been escalated, use one no-retry recent mongod log
           call only if the existing read-only database binding is still reachable. Returned
@@ -1278,6 +1714,46 @@ common_alerts:
                 - "created=created"
                 - "config_id=alertConfigId"
       - step: 2
+        title: Check whether query efficiency on the host is costing CPU or latency
+        description: |-
+          An index suggestion is an optimisation finding; these hourly points say whether it matters now.
+          Interpret: QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED high for hours => a regular query
+          without a good index; a spike at one point => a one-off or batch query.
+          OPERATIONS_SCAN_AND_ORDER rising => in-memory sorts the index does not cover.
+          OP_EXECUTION_TIME_READS or PROCESS_NORMALIZED_CPU_USER rising together with targeting => it is
+          costing latency/CPU now; flat => a low-impact optimisation. Then use Performance Advisor to name
+          the namespace.
+        tool_calls:
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The same host over the last 8 hours at 1-hour averages: a sudden change, a slow climb, or a
+              level that was always this high. Hourly averages flatten short spikes; use the 5-minute call for
+              the onset. Each row: metric, units, `from` = time of the first point, `points` = values oldest
+              -> newest at the call's granularity (a missing point is skipped, so a row with fewer points
+              cannot be mapped to exact times). Windows end at the time of this investigation, which normally
+              runs minutes after the alert: if `from` is later than the alert's `created`, the alert is
+              outside the window — say so instead of reading the numbers as the incident. NOT RUN (no host on
+              the alert) means host metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED
+                  - QUERY_TARGETING_SCANNED_PER_RETURNED
+                  - OPERATIONS_SCAN_AND_ORDER
+                  - OP_EXECUTION_TIME_READS
+                  - OPCOUNTER_QUERY
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - CACHE_BYTES_READ_INTO
+                granularity: PT1H
+                period: PT8H
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+      - step: 3
         title: Retrieve and qualify the recommendation
         description: |-
           Read the existing get_performance_advisor output once. Do not assume this wrapper exposes
@@ -1324,7 +1800,7 @@ common_alerts:
                 - "returned=operations[0].raw.attr.nreturned"
                 - "cpu_ns=operations[0].raw.attr.cpuNanos"
                 - "query=operations[0].predicates"
-      - step: 3
+      - step: 4
         title: Compare with currently defined indexes on the mapped cluster
         description: |-
           Only after database credential mapping is verified, inspect at most two observed namespaces.
@@ -1345,7 +1821,7 @@ common_alerts:
                 database: $database
                 collection: $collection
               timeout: 10
-      - step: 4
+      - step: 5
         title: Validate the recommendation against structure and the current query plan
         description: For at most one high-value recommendation, use the observed namespace to inspect a small
           structural schema sample and, only when the Advisor evidence contains an exact executable FIND
@@ -1496,6 +1972,85 @@ common_alerts:
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
       - step: 3
+        title: Measure CPU and its drivers on the alerted host before vs during the alert, and check what changed
+        description: |-
+          Interpret: (a) PROCESS_NORMALIZED_CPU_USER rising together with OPCOUNTER_* or CONNECTIONS =>
+          more traffic; name which operation type rose and when. (b) CPU rising while operation counts
+          stay flat and QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED is high or rising => inefficient
+          queries / a missing index; Performance Advisor (next step) names them. (c)
+          SYSTEM_NORMALIZED_CPU_STEAL high (above ~10%) => the VM is losing CPU to its host: the tier is
+          too small for the load (common on M10/M20). (d) SYSTEM_NORMALIZED_CPU_IOWAIT high => CPU is
+          waiting on disk; check disk latency. (e) a change that lines up with an update, maintenance,
+          autoscaling or election event => that operation (an index build, initial sync, or a new primary
+          taking all the traffic). (f) OP_EXECUTION_TIME_READS rising with CPU => the CPU pressure is
+          slowing queries (impact). Report the host's role (list_processes).
+        tool_calls:
+          - *atlas_server_role
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The alerted host over the last 45 minutes at 5-minute points: before vs during the alert. Each
+              row: metric, units, `from` = time of the first point, `points` = values oldest -> newest at the
+              call's granularity (a missing point is skipped, so a row with fewer points cannot be mapped to
+              exact times). Windows end at the time of this investigation, which normally runs minutes after
+              the alert: if `from` is later than the alert's `created`, the alert is outside the window — say
+              so instead of reading the numbers as the incident. NOT RUN (no host on the alert) means host
+              metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - SYSTEM_NORMALIZED_CPU_USER
+                  - SYSTEM_NORMALIZED_CPU_STEAL
+                  - SYSTEM_NORMALIZED_CPU_IOWAIT
+                  - CONNECTIONS
+                  - OPCOUNTER_QUERY
+                  - OPCOUNTER_UPDATE
+                  - OPCOUNTER_INSERT
+                  - QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED
+                  - OP_EXECUTION_TIME_READS
+                granularity: PT5M
+                period: PT45M
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The same host over the last 8 hours at 1-hour averages: a sudden change, a slow climb, or a
+              level that was always this high. Hourly averages flatten short spikes; use the 5-minute call for
+              the onset. Each row: metric, units, `from` = time of the first point, `points` = values oldest
+              -> newest at the call's granularity (a missing point is skipped, so a row with fewer points
+              cannot be mapped to exact times). Windows end at the time of this investigation, which normally
+              runs minutes after the alert: if `from` is later than the alert's `created`, the alert is
+              outside the window — say so instead of reading the numbers as the incident. NOT RUN (no host on
+              the alert) means host metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - SYSTEM_NORMALIZED_CPU_USER
+                  - SYSTEM_NORMALIZED_CPU_STEAL
+                  - SYSTEM_NORMALIZED_CPU_IOWAIT
+                  - CONNECTIONS
+                  - OPCOUNTER_QUERY
+                  - OPCOUNTER_UPDATE
+                  - OPCOUNTER_INSERT
+                  - QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED
+                  - OP_EXECUTION_TIME_READS
+                granularity: PT1H
+                period: PT8H
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - *atlas_cluster_events
+      - step: 4
         title: Identify query inefficiency candidates and inspect their indexes
         description: |-
           Call Performance Advisor once if budget permits. Report observed namespace, query-shape
@@ -1558,7 +2113,7 @@ common_alerts:
                 database: $database
                 collection: $collection
               timeout: 10
-      - step: 4
+      - step: 5
         title: Inspect recent mongod evidence for CPU/query symptoms
         description: When the same-cluster database binding is reachable, inspect one bounded recent mongod
           log snapshot for returned slow-operation, query, storage, replication, or network messages. Use only
@@ -1580,7 +2135,7 @@ common_alerts:
                 type: global
                 limit: 50
               timeout: 10
-      - step: 5
+      - step: 6
         title: Validate one hot-query hypothesis without executing it
         description: Only after Advisor identifies an exact namespace and an executable FIND predicate,
           compare sampled field structure and the current queryPlanner plan. Schema sampling is capped at 10
@@ -1693,6 +2248,76 @@ common_alerts:
                 - "created=created"
                 - "config_id=alertConfigId"
       - step: 2
+        title: Measure query targeting and its cost on the alerted host before vs during the alert
+        description: |-
+          QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED is the alert metric. Interpret: high for hours in
+          the hourly points => a regular query without a good index; a spike at one point => a one-off or
+          batch query (match its time to OPCOUNTER_QUERY / OPCOUNTER_GETMORE). OPERATIONS_SCAN_AND_ORDER
+          rising => in-memory sorts the index does not cover. OP_EXECUTION_TIME_READS or
+          PROCESS_NORMALIZED_CPU_USER rising with targeting => it is costing latency/CPU; flat => low
+          impact. CACHE_BYTES_READ_INTO rising => the scans are pulling data from disk into the cache.
+          Then use Performance Advisor in the next step to name the namespace and query shape.
+        tool_calls:
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The alerted host over the last 45 minutes at 5-minute points: before vs during the alert. Each
+              row: metric, units, `from` = time of the first point, `points` = values oldest -> newest at the
+              call's granularity (a missing point is skipped, so a row with fewer points cannot be mapped to
+              exact times). Windows end at the time of this investigation, which normally runs minutes after
+              the alert: if `from` is later than the alert's `created`, the alert is outside the window — say
+              so instead of reading the numbers as the incident. NOT RUN (no host on the alert) means host
+              metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED
+                  - QUERY_TARGETING_SCANNED_PER_RETURNED
+                  - OPERATIONS_SCAN_AND_ORDER
+                  - OP_EXECUTION_TIME_READS
+                  - OPCOUNTER_QUERY
+                  - OPCOUNTER_GETMORE
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - CACHE_BYTES_READ_INTO
+                granularity: PT5M
+                period: PT45M
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The same host over the last 8 hours at 1-hour averages: a sudden change, a slow climb, or a
+              level that was always this high. Hourly averages flatten short spikes; use the 5-minute call for
+              the onset. Each row: metric, units, `from` = time of the first point, `points` = values oldest
+              -> newest at the call's granularity (a missing point is skipped, so a row with fewer points
+              cannot be mapped to exact times). Windows end at the time of this investigation, which normally
+              runs minutes after the alert: if `from` is later than the alert's `created`, the alert is
+              outside the window — say so instead of reading the numbers as the incident. NOT RUN (no host on
+              the alert) means host metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - QUERY_TARGETING_SCANNED_OBJECTS_PER_RETURNED
+                  - QUERY_TARGETING_SCANNED_PER_RETURNED
+                  - OPERATIONS_SCAN_AND_ORDER
+                  - OP_EXECUTION_TIME_READS
+                  - OPCOUNTER_QUERY
+                  - OPCOUNTER_GETMORE
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - CACHE_BYTES_READ_INTO
+                granularity: PT1H
+                period: PT8H
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+      - step: 3
         title: Find evidence-backed namespaces and query shapes
         description: |-
           Use only fields actually returned by Performance Advisor. Separate its known/unknown
@@ -1740,7 +2365,7 @@ common_alerts:
                 - "returned=operations[0].raw.attr.nreturned"
                 - "cpu_ns=operations[0].raw.attr.cpuNanos"
                 - "query=operations[0].predicates"
-      - step: 3
+      - step: 4
         title: Inspect existing index definitions and prepare a reviewable proposal
         description: |-
           Inspect only namespaces observed in authorized Advisor evidence. Keep ordered keys and
@@ -1760,7 +2385,7 @@ common_alerts:
                 database: $database
                 collection: $collection
               timeout: 10
-      - step: 4
+      - step: 5
         title: Inspect recent mongod query evidence
         description: Use one recent mongod log snapshot from the verified binding for supporting
           slow-operation/query messages. If logs return docsExamined, keysExamined, nreturned, planSummary or
@@ -1782,7 +2407,7 @@ common_alerts:
                 type: global
                 limit: 50
               timeout: 10
-      - step: 5
+      - step: 6
         title: Validate the leading query/index hypothesis with schema and queryPlanner
         description: For one exact namespace/query candidate returned by Advisor, sample up to 10 documents
           for structural field types and run queryPlanner explain only if the FIND predicate is executable and
@@ -1895,7 +2520,7 @@ common_alerts:
           Atlas-only path and skip all subsequent database calls. Otherwise inspect returned disk and
           autoscaling settings. Disabled autoscaling is a constraint, not proven cause of disk growth.
           Enabled autoscaling plus a disk alert does not prove failure, tier maximum, or a resize in
-          progress. Do not compute time-to-full from one percentage or from notification recurrence.
+          progress. Do not compute time-to-full from one percentage or from notification recurrence; use the hourly disk trend in the next step.
         tool_calls:
           - tool_id: mcp.mongodb-atlas.inspect_cluster
             description: |-
@@ -1926,6 +2551,51 @@ common_alerts:
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
       - step: 3
+        title: Measure disk growth on the alerted host and check autoscaling events
+        description: |-
+          Interpret: (a) DISK_PARTITION_SPACE_PERCENT_USED rising steadily over the hourly points => data
+          growth; the slope is the growth per hour. Estimate time to full as (100 - latest %) / slope only
+          when the slope is steady across the points, and say it is an estimate. (b) one step up at a
+          single point that lines up with OPCOUNTER_INSERT / DOCUMENT_METRICS_INSERTED or
+          OPLOG_RATE_GB_PER_HOUR rising => a one-off load (bulk import, backfill). (c) DB_STORAGE_TOTAL
+          much larger than DB_DATA_SIZE_TOTAL => allocated space not reused after deletes (fragmentation),
+          not new data. (d) DISK_AUTO_SCALE_* events: initiated and completed => already handled; failed,
+          or none while disk autoscaling is enabled => escalate. (e) DISK_PARTITION_LATENCY_WRITE or
+          DISK_QUEUE_DEPTH high => the disk is also slow (IOPS limit), a separate problem from space.
+        tool_calls:
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The same host over the last 8 hours at 1-hour averages: a sudden change, a slow climb, or a
+              level that was always this high. Hourly averages flatten short spikes; use the 5-minute call for
+              the onset. Each row: metric, units, `from` = time of the first point, `points` = values oldest
+              -> newest at the call's granularity (a missing point is skipped, so a row with fewer points
+              cannot be mapped to exact times). Windows end at the time of this investigation, which normally
+              runs minutes after the alert: if `from` is later than the alert's `created`, the alert is
+              outside the window — say so instead of reading the numbers as the incident. NOT RUN (no host on
+              the alert) means host metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - DB_DATA_SIZE_TOTAL
+                  - DB_STORAGE_TOTAL
+                  - OPLOG_RATE_GB_PER_HOUR
+                  - OPCOUNTER_INSERT
+                  - DOCUMENT_METRICS_INSERTED
+                  - DOCUMENT_METRICS_DELETED
+                  - OPCOUNTER_TTL_DELETED
+                granularity: PT1H
+                period: PT8H
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - *atlas_server_disk
+          - *atlas_disk_trend
+          - *atlas_cluster_events
+      - step: 4
         title: Inspect a bounded database storage snapshot
         description: |-
           Only with verified database credential mapping and no emergency: reuse a cached catalog
@@ -1957,7 +2627,7 @@ common_alerts:
               arguments:
                 database: $database
               timeout: 10
-      - step: 4
+      - step: 5
         title: Inspect only a few evidence-backed collection candidates
         description: |-
           Use a namespace already present in evidence; otherwise list collections in the selected
@@ -1990,7 +2660,7 @@ common_alerts:
                 database: $database
                 collection: $collection
               timeout: 10
-      - step: 5
+      - step: 6
         title: Inspect recent storage-engine messages as supporting evidence
         description: After bounded storage snapshots, inspect one recent mongod log buffer for returned
           WiredTiger, checkpoint, storage, journal, recovery, or disk-related warnings/errors. Logs can
@@ -2124,6 +2794,85 @@ common_alerts:
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
       - step: 3
+        title: Measure connections and traffic on the alerted host before vs during the alert, and check what changed
+        description: |-
+          Interpret: (a) CONNECTIONS jumping while OPCOUNTER_* and NETWORK_NUM_REQUESTS stay flat =>
+          connections opened but not used: a client pool misconfiguration or leak, or many application
+          pods (re)starting at once (a deploy) — give the time of the jump. (b) connections rising
+          together with operations => real traffic growth. (c) an election, restart or update event just
+          before => clients reconnecting after a failover. (d)
+          CONNECTION_RATE_LIMITING_REJECTED_CONNECTIONS above 0 => Atlas is already rejecting new
+          connections (impact). (e) CURSORS_TOTAL_OPEN climbing => cursors are not being closed
+          (application bug). (f) OP_EXECUTION_TIME_READS rising first => slow queries hold connections
+          longer. Report the host's role (list_processes). These metrics are per server, not per client:
+          never name a culprit application from them.
+        tool_calls:
+          - *atlas_server_role
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The alerted host over the last 45 minutes at 5-minute points: before vs during the alert. Each
+              row: metric, units, `from` = time of the first point, `points` = values oldest -> newest at the
+              call's granularity (a missing point is skipped, so a row with fewer points cannot be mapped to
+              exact times). Windows end at the time of this investigation, which normally runs minutes after
+              the alert: if `from` is later than the alert's `created`, the alert is outside the window — say
+              so instead of reading the numbers as the incident. NOT RUN (no host on the alert) means host
+              metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - CONNECTIONS
+                  - CONNECTION_RATE_LIMITING_OFFERED_CONNECTIONS
+                  - CONNECTION_RATE_LIMITING_REJECTED_CONNECTIONS
+                  - NETWORK_NUM_REQUESTS
+                  - OPCOUNTER_QUERY
+                  - OPCOUNTER_CMD
+                  - CURSORS_TOTAL_OPEN
+                  - OP_EXECUTION_TIME_READS
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - SYSTEM_MEMORY_USED
+                granularity: PT5M
+                period: PT45M
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - tool_id: mcp.mongodb-atlas.get_process_measurements
+            description: |-
+              The same host over the last 8 hours at 1-hour averages: a sudden change, a slow climb, or a
+              level that was always this high. Hourly averages flatten short spikes; use the 5-minute call for
+              the onset. Each row: metric, units, `from` = time of the first point, `points` = values oldest
+              -> newest at the call's granularity (a missing point is skipped, so a row with fewer points
+              cannot be mapped to exact times). Windows end at the time of this investigation, which normally
+              runs minutes after the alert: if `from` is later than the alert's `created`, the alert is
+              outside the window — say so instead of reading the numbers as the incident. NOT RUN (no host on
+              the alert) means host metrics could not be read: say so.
+            params:
+              arguments:
+                projectId: $groupId
+                processId: $host
+                metrics:
+                  - CONNECTIONS
+                  - CONNECTION_RATE_LIMITING_OFFERED_CONNECTIONS
+                  - CONNECTION_RATE_LIMITING_REJECTED_CONNECTIONS
+                  - NETWORK_NUM_REQUESTS
+                  - OPCOUNTER_QUERY
+                  - OPCOUNTER_CMD
+                  - CURSORS_TOTAL_OPEN
+                  - OP_EXECUTION_TIME_READS
+                  - PROCESS_NORMALIZED_CPU_USER
+                  - SYSTEM_MEMORY_USED
+                granularity: PT1H
+                period: PT8H
+              timeout: 30
+              rows: "measurements[*]"
+              max_rows: 10
+              summary_chars: 4000
+              fields: *atlas_series_fields
+          - *atlas_cluster_events
+      - step: 4
         title: Optionally look for slow-operation candidates
         description: |-
           Only when already-returned query-efficiency evidence makes it useful, obtain Advisor
@@ -2169,7 +2918,7 @@ common_alerts:
                 - "returned=operations[0].raw.attr.nreturned"
                 - "cpu_ns=operations[0].raw.attr.cpuNanos"
                 - "query=operations[0].predicates"
-      - step: 4
+      - step: 5
         title: Inspect recent network/authentication evidence
         description: Use one bounded recent mongod log call to look for returned NETWORK/ACCESS messages such
           as connection churn, authentication failures, TLS/network errors, or timeouts. Because the tool has
@@ -2190,7 +2939,7 @@ common_alerts:
                 type: global
                 limit: 50
               timeout: 10
-      - step: 5
+      - step: 6
         title: Validate a slow-query holding-connection hypothesis when evidence is strong
         description: Only if Performance Advisor produced one exact executable query candidate and connection
           pressure is not in an emergency state, optionally inspect its schema and current queryPlanner plan.
@@ -2306,8 +3055,7 @@ common_alerts:
           Notify DB/platform owner before enrichment. Inspect clusterType and configuration state.
           An unexpected REPLICASET result is an identity/configuration inconsistency: verify binding
           before calling the rule misconfigured. UPDATING is not proof of router maintenance; IDLE is
-          not proof that no planned operation exists. Configured router/topology information is not
-          live process health. Do not invent missing router counts, restart reasons, network faults
+          not proof that no planned operation exists. Configured router/topology information is not live process health; list_processes (next step) shows the mongos processes and their last ping. Do not invent missing router counts, restart reasons, network faults
           or total customer impact. Skip direct database calls because they may depend on the missing
           routers; repeated timeouts only add noise and do not diagnose the outage.
         tool_calls:
@@ -2339,6 +3087,17 @@ common_alerts:
                 - "disk_iops=replicationSpecs[0].regionConfigs[0].electableSpecs.diskIOPS"
                 - "compute_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.compute"
                 - "disk_autoscaling=replicationSpecs[0].regionConfigs[0].autoScaling.diskGB.enabled"
+      - step: 3
+        title: Check the routers' state and what changed, from Atlas
+        description: |-
+          Atlas control-plane reads only (they do not go through the missing routers). Interpret:
+          list_processes rows with role SHARD_MONGOS and their last_ping — none present, or every
+          last_ping minutes old => the routers are down; a recent last_ping => they are back. Events:
+          CLUSTER_MONGOS_IS_MISSING and its time; an update, maintenance or restart event around it =>
+          expected during that operation (say when it ended); none => a router problem to escalate.
+        tool_calls:
+          - *atlas_server_role
+          - *atlas_cluster_events
     remediation:
       - action: escalate_router_availability
         description: DB owner should verify live router health and Atlas activity in the UI and involve
