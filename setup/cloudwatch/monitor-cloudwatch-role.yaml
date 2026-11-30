@@ -159,27 +159,27 @@ Resources:
                   - cloudwatch:PutMetricAlarm
                   - cloudwatch:DeleteAlarms
                 Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:monitor-*'
+              # The platform creates these once and then only updates them, e.g. with a new
+              # webhook URL or token, so it cannot delete them.
               - Sid: ManageMonitorAlertDelivery
                 Effect: Allow
                 Action:
                   - events:CreateConnection
                   - events:UpdateConnection
                   - events:DescribeConnection
-                  - events:DeleteConnection
                   - events:CreateApiDestination
                   - events:UpdateApiDestination
                   - events:DescribeApiDestination
-                  - events:DeleteApiDestination
                   - events:PutRule
                   - events:DescribeRule
-                  - events:DeleteRule
                   - events:PutTargets
-                  - events:RemoveTargets
                   - events:ListTargetsByRule
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:connection/monitor-*'
                   - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:api-destination/monitor-*'
                   - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/monitor-*'
+              # EventBridge keeps the connection's token in this secret, using these
+              # permissions. No DeleteSecret: the platform never deletes the connection.
               - Sid: StoreDeliveryTokenAsEventBridgeSecret
                 Effect: Allow
                 Action:
@@ -188,7 +188,6 @@ Resources:
                   - secretsmanager:PutSecretValue
                   - secretsmanager:GetSecretValue
                   - secretsmanager:DescribeSecret
-                  - secretsmanager:DeleteSecret
                 Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:events!connection/*'
               - Sid: AllowEventBridgeApiDestinationsServiceRole
                 Effect: Allow
