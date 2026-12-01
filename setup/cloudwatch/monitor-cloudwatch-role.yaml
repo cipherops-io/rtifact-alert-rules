@@ -14,6 +14,7 @@ Metadata:
         Parameters:
           - PlatformRoleArn
           - ExternalId
+          - NamePrefix
       - Label:
           default: Scope
         Parameters:
@@ -24,6 +25,8 @@ Metadata:
         default: Platform role ARN
       ExternalId:
         default: External ID
+      NamePrefix:
+        default: Name prefix
       RoleRegion:
         default: Region that creates the roles
       CreateInvokeRole:
@@ -46,6 +49,16 @@ Parameters:
     MaxLength: 1224
     AllowedPattern: '^[\w+=,.@:/-]+$'
     ConstraintDescription: 'must be 2-1224 letters, digits or + = , . @ : / - _ characters.'
+  NamePrefix:
+    Type: String
+    Default: monitor
+    Description: >-
+      Start of the name of every alarm and EventBridge item the platform creates, for example
+      tcpl-obs gives tcpl-obs-rds-cpu-above-90. The platform may create, change and delete only
+      items whose names start with it. Enter the same prefix in the platform's connection form.
+      Choose it once: alarms made under an earlier prefix are no longer managed by the platform.
+    AllowedPattern: '^[a-z][a-z0-9-]{0,18}[a-z0-9]$'
+    ConstraintDescription: must be 2-20 lowercase letters, digits or hyphens, starting with a letter and not ending with a hyphen, for example tcpl-obs.
   RoleRegion:
     Type: String
     Description: >-
@@ -102,7 +115,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: events:InvokeApiDestination
-                Resource: !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:api-destination/monitor-*'
+                Resource: !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:api-destination/${NamePrefix}-*'
 
   # The platform assumes this role. Same permissions as the MonitorCloudWatchIntegration
   # policy in the setup guide. The name is fixed: the platform's own role is allowed to
@@ -158,7 +171,7 @@ Resources:
                 Action:
                   - cloudwatch:PutMetricAlarm
                   - cloudwatch:DeleteAlarms
-                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:monitor-*'
+                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:${NamePrefix}-*'
               # The platform creates these once and then only updates them, e.g. with a new
               # webhook URL or token, so it cannot delete them.
               - Sid: ManageMonitorAlertDelivery
@@ -175,9 +188,9 @@ Resources:
                   - events:PutTargets
                   - events:ListTargetsByRule
                 Resource:
-                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:connection/monitor-*'
-                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:api-destination/monitor-*'
-                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/monitor-*'
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:connection/${NamePrefix}-*'
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:api-destination/${NamePrefix}-*'
+                  - !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/${NamePrefix}-*'
               # EventBridge keeps the connection's token in this secret, using these
               # permissions. No DeleteSecret: the platform never deletes the connection.
               - Sid: StoreDeliveryTokenAsEventBridgeSecret
