@@ -898,10 +898,7 @@ groups:
 
       # Fires for any detached reason except operator actions. 'ignored' parts are
       # usually leftovers after a restart or merge (data already in a covering
-      # part), so they only fire when they grew or appeared in the last 6h, or
-      # exceed 10% of the table's parts.
-      # $value is always a detached-part count: on the ratio branch the division
-      # is only a filter, and `and on (...)` keeps the left side's value.
+      # part), so they only fire when they grew or appeared in the last 6h.
       - alert: ClickHouseDetachedPartsPresent
         expr: |
           (
@@ -921,17 +918,6 @@ groups:
             unless
             sum by (chi, hostname, database, table, reason) (chi_clickhouse_metric_DetachedParts{reason="ignored"} offset 6h)
           )
-          or
-          (
-            sum by (chi, hostname, database, table, reason) (chi_clickhouse_metric_DetachedParts{reason="ignored"})
-            and on (chi, hostname, database, table)
-            (
-              sum by (chi, hostname, database, table) (chi_clickhouse_metric_DetachedParts{reason="ignored"})
-              /
-              sum by (chi, hostname, database, table) (chi_clickhouse_table_parts)
-              > 0.10
-            )
-          )
         for: 15m
         labels:
           sourceType: metric
@@ -942,15 +928,14 @@ groups:
           signal: cause
           category: data
           runbook: runbooks/databases/clickhouse.yaml
-          query: DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h, or ignored > 10% of active parts
+          query: DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h
         annotations:
           summary: "ClickHouse has detached parts the server did not expect"
           description: >-
             {{ $value | humanize }} part(s) of {{ $labels.database }}.{{ $labels.table }} on host
             {{ $labels.hostname }} (CHI {{ $labels.chi }}) are detached with reason '{{ $labels.reason }}'.
             {{ if eq $labels.reason "ignored" -}}
-            The number of ignored parts grew or appeared in the last 6h, or they exceed 10% of the table's
-            active parts. Ignored parts are usually leftovers after a restart or merge and often do not mean
+            The number of ignored parts grew or appeared in the last 6h. Ignored parts are usually leftovers after a restart or merge and often do not mean
             missing rows; verify row counts against another replica before dropping them.
             {{- else -}}
             Detached parts are excluded from every query, so those rows are missing from results on this

@@ -1595,7 +1595,7 @@ tests:
               signal: "cause"
               category: "data"
               runbook: "runbooks/databases/clickhouse.yaml"
-              query: "DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h, or ignored > 10% of active parts"
+              query: "DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h"
               chi: "prod3"
               hostname: "chi-prod3-cluster-0-0"
               database: "analytics"
@@ -1641,7 +1641,7 @@ tests:
               signal: "cause"
               category: "data"
               runbook: "runbooks/databases/clickhouse.yaml"
-              query: "DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h, or ignored > 10% of active parts"
+              query: "DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h"
               chi: "prod3"
               hostname: "chi-prod3-cluster-0-0"
               database: "analytics"
@@ -1649,7 +1649,7 @@ tests:
               reason: "ignored"
             exp_annotations:
               summary: "ClickHouse has detached parts the server did not expect"
-              description: "74 part(s) of analytics.events on host chi-prod3-cluster-0-0 (CHI prod3) are detached with reason 'ignored'. The number of ignored parts grew or appeared in the last 6h, or they exceed 10% of the table's active parts. Ignored parts are usually leftovers after a restart or merge and often do not mean missing rows; verify row counts against another replica before dropping them."
+              description: "74 part(s) of analytics.events on host chi-prod3-cluster-0-0 (CHI prod3) are detached with reason 'ignored'. The number of ignored parts grew or appeared in the last 6h. Ignored parts are usually leftovers after a restart or merge and often do not mean missing rows; verify row counts against another replica before dropping them."
               runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/clickhouse.yaml#clickhousedetachedpartspresent"
 
   # ============================================================
@@ -1689,7 +1689,7 @@ tests:
               signal: "cause"
               category: "data"
               runbook: "runbooks/databases/clickhouse.yaml"
-              query: "DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h, or ignored > 10% of active parts"
+              query: "DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h"
               chi: "prod3"
               hostname: "chi-prod3-cluster-0-0"
               database: "analytics"
@@ -1697,12 +1697,13 @@ tests:
               reason: "ignored"
             exp_annotations:
               summary: "ClickHouse has detached parts the server did not expect"
-              description: "20 part(s) of analytics.events on host chi-prod3-cluster-0-0 (CHI prod3) are detached with reason 'ignored'. The number of ignored parts grew or appeared in the last 6h, or they exceed 10% of the table's active parts. Ignored parts are usually leftovers after a restart or merge and often do not mean missing rows; verify row counts against another replica before dropping them."
+              description: "20 part(s) of analytics.events on host chi-prod3-cluster-0-0 (CHI prod3) are detached with reason 'ignored'. The number of ignored parts grew or appeared in the last 6h. Ignored parts are usually leftovers after a restart or merge and often do not mean missing rows; verify row counts against another replica before dropping them."
               runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/clickhouse.yaml#clickhousedetachedpartspresent"
 
   # ============================================================
-  # ClickHouseDetachedPartsPresent: positive — stable ignored parts above
-  # 10% of the table's parts (74 of 500). $value is the part count.
+  # ClickHouseDetachedPartsPresent: negative — stable ignored parts above
+  # 10% of the table's parts (74 of 500) no longer fire; only growth or
+  # new ignored series do.
   # ============================================================
   - interval: 1m
     input_series:
@@ -1713,26 +1714,7 @@ tests:
     alert_rule_test:
       - eval_time: 7h
         alertname: ClickHouseDetachedPartsPresent
-        exp_alerts:
-          - exp_labels:
-              sourceType: "metric"
-              severity: "warning"
-              priority: "P2"
-              notify_every: "2h"
-              tech_stack: "clickhouse"
-              signal: "cause"
-              category: "data"
-              runbook: "runbooks/databases/clickhouse.yaml"
-              query: "DetachedParts non-ignored > 0, or ignored parts grew/appeared in 6h, or ignored > 10% of active parts"
-              chi: "prod3"
-              hostname: "chi-prod3-cluster-0-0"
-              database: "analytics"
-              table: "events"
-              reason: "ignored"
-            exp_annotations:
-              summary: "ClickHouse has detached parts the server did not expect"
-              description: "74 part(s) of analytics.events on host chi-prod3-cluster-0-0 (CHI prod3) are detached with reason 'ignored'. The number of ignored parts grew or appeared in the last 6h, or they exceed 10% of the table's active parts. Ignored parts are usually leftovers after a restart or merge and often do not mean missing rows; verify row counts against another replica before dropping them."
-              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/clickhouse.yaml#clickhousedetachedpartspresent"
+        exp_alerts: []
 
   # # ============================================================
   # # ClickHouseTooManyMutations: positive — 150 unfinished mutations
