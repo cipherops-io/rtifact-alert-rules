@@ -321,7 +321,7 @@
 | `KubeletDown` | critical | P0 | 5m | symptom | `sum by (rtf_cluster_id, rtf_env, rtf_service) (up{job="kubelet"}) == 0 or absen…` | [kubelet.yaml](runbooks/kubernetes/kubelet.yaml) |
 | `KubeletNodeNotReady` | critical | P1 | 10m | symptom | `kube_node_status_condition{condition="Ready",status="true"} == 0` | [kubelet.yaml](runbooks/kubernetes/kubelet.yaml) |
 | `KubeletMemoryPressure` | critical | P1 | 5m | cause | `kube_node_status_condition{condition="MemoryPressure",status="true"} == 1` | [kubelet.yaml](runbooks/kubernetes/kubelet.yaml) |
-| `KubeletDiskPressure` | critical | P1 | 5m | cause | `kube_node_status_condition{condition="DiskPressure",status="true"} == 1` | [kubelet.yaml](runbooks/kubernetes/kubelet.yaml) |
+| `KubeletDiskPressure` | critical | P1 | 5m | cause | `max_over_time(kube_node_status_condition{condition="DiskPressure",status="true"…` | [kubelet.yaml](runbooks/kubernetes/kubelet.yaml) |
 | `KubeletPIDPressure` | critical | P1 | 5m | cause | `kube_node_status_condition{condition="PIDPressure",status="true"} == 1` | [kubelet.yaml](runbooks/kubernetes/kubelet.yaml) |
 | `KubeletNetworkUnavailable` | critical | P1 | 5m | symptom | `kube_node_status_condition{condition="NetworkUnavailable",status="true"} == 1` | [kubelet.yaml](runbooks/kubernetes/kubelet.yaml) |
 | `KubeletPodLifecycleEventGeneratorLatencyHigh` | warning | P2 | 5m | cause | `histogram_quantile(0.99, rate(kubelet_pleg_relist_duration_seconds_bucket{job="…` | [kubelet.yaml](runbooks/kubernetes/kubelet.yaml) |
@@ -334,7 +334,7 @@
 | Alert | Severity | Priority | For | Signal | Expression | Runbook |
 |---|---|---|---|---|---|---|
 | `NodeExporterDown` | warning | P2 | 10m | symptom | `up{job=~"node-exporter\|node_exporter"} == 0` | [node-exporter.yaml](runbooks/kubernetes/node-exporter.yaml) |
-| `NodeFilesystemAlmostOutOfSpace` | warning | P2 | 30m | cause | `(node_filesystem_avail_bytes{fstype!~"tmpfs\|fuse.lxcfs\|squashfs\|overlay"} / nod…` | [node-exporter.yaml](runbooks/kubernetes/node-exporter.yaml) |
+| `NodeFilesystemAlmostOutOfSpace` | warning | P2 | 15m | cause | `(node_filesystem_avail_bytes{fstype!~"tmpfs\|fuse.lxcfs\|squashfs\|overlay"} / nod…` | [node-exporter.yaml](runbooks/kubernetes/node-exporter.yaml) |
 | `NodeFilesystemOutOfSpace` | critical | P1 | 10m | cause | `(node_filesystem_avail_bytes{fstype!~"tmpfs\|fuse.lxcfs\|squashfs\|overlay"} / nod…` | [node-exporter.yaml](runbooks/kubernetes/node-exporter.yaml) |
 | `NodeFilesystemAlmostOutOfFiles` | warning | P2 | 30m | cause | `(node_filesystem_files_free{fstype!~"tmpfs\|fuse.lxcfs\|squashfs\|overlay"} / node…` | [node-exporter.yaml](runbooks/kubernetes/node-exporter.yaml) |
 | `NodeMemoryHighUsage` | warning | P2 | 10m | cause | `(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.90` | [node-exporter.yaml](runbooks/kubernetes/node-exporter.yaml) |
@@ -358,7 +358,8 @@
 | `KubePodNotReady` | warning | P2 | 15m | symptom | `kube_pod_status_ready{condition="true"} == 0 unless on(namespace, pod) kube_pod…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeDeploymentReplicasMismatch` | warning | P2 | 15m | symptom | `kube_deployment_spec_replicas != kube_deployment_status_replicas_available` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeDeploymentRolloutStuck` | warning | P2 | 15m | cause | `kube_deployment_status_condition{condition="Progressing",status="false"} == 1` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
-| `KubeStatefulSetReplicasMismatch` | critical | P1 | 10m | symptom | `kube_statefulset_status_replicas_ready != kube_statefulset_replicas` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
+| `KubeStatefulSetReplicasMismatch` | warning | P2 | 0m | symptom | `sum_over_time((kube_statefulset_status_replicas_ready < bool kube_statefulset_r…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
+| `KubeStatefulSetQuorumLost` | critical | P1 | 5m | symptom | `kube_statefulset_status_replicas_ready < floor(kube_statefulset_replicas / 2) +…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeDaemonSetNotScheduled` | warning | P2 | 15m | symptom | `kube_daemonset_status_desired_number_scheduled != kube_daemonset_status_number_…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePodImagePullBackOff` | warning | P2 | 5m | symptom | `max without (reason) ( max_over_time(kube_pod_container_status_waiting_reason{r…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeJobFailed` | warning | P2 | 15m | symptom | `kube_job_status_failed > 0 and kube_job_status_succeeded == 0` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
@@ -556,4 +557,4 @@
 
 ---
 
-_368 alerts across 31 files in 8 categories._
+_370 alerts across 31 files in 8 categories._

@@ -298,3 +298,118 @@ tests:
       - eval_time: 25m
         alertname: RedisCommandLatencyHigh
         exp_alerts: []
+
+  # ============================================================
+  # RedisKeyspaceHitRatioLow: negative — ALT-423 pattern. Dragonfly in cache mode
+  # (maxmemory_policy="eviction") with a permanently low but stable ~10% hit ratio,
+  # 20 lookups/s, and no evictions. The old rule fired here every hour; nothing is wrong.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'redis_keyspace_hits_total{instance="10.234.122.102:9121",namespace="monitoring",pod="platform-redis-exporter"}'
+        values: '0+120x900'
+      - series: 'redis_keyspace_misses_total{instance="10.234.122.102:9121",namespace="monitoring",pod="platform-redis-exporter"}'
+        values: '0+1080x900'
+      - series: 'redis_evicted_keys_total{instance="10.234.122.102:9121",namespace="monitoring",pod="platform-redis-exporter"}'
+        values: '0x900'
+      - series: 'redis_instance_info{instance="10.234.122.102:9121",namespace="monitoring",pod="platform-redis-exporter",maxmemory_policy="eviction",redis_version="7.4.0"}'
+        values: '1x900'
+    alert_rule_test:
+      - eval_time: 14h
+        alertname: RedisKeyspaceHitRatioLow
+        exp_alerts: []
+
+  # ============================================================
+  # RedisKeyspaceHitRatioLow: positive — case 1: 50% hit ratio while keys are being
+  # evicted (cache too small). Fires even with no 12h history for a baseline.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'redis_keyspace_hits_total{instance="10.0.0.2:9121",namespace="monitoring",pod="cache-exporter"}'
+        values: '0+600x30'
+      - series: 'redis_keyspace_misses_total{instance="10.0.0.2:9121",namespace="monitoring",pod="cache-exporter"}'
+        values: '0+600x30'
+      - series: 'redis_evicted_keys_total{instance="10.0.0.2:9121",namespace="monitoring",pod="cache-exporter"}'
+        values: '0+60x30'
+      - series: 'redis_instance_info{instance="10.0.0.2:9121",namespace="monitoring",pod="cache-exporter",maxmemory_policy="allkeys-lru"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: RedisKeyspaceHitRatioLow
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              notify_every: "1h"
+              tech_stack: redis
+              signal: cause
+              category: data
+              runbook: runbooks/databases/redis.yaml
+              query: ((rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))) < 0.80 and (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m])) > 10) and on (namespace, pod, instance) (rate(redis_evicted_keys_total[10m]) > 0 or (rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))) < (increase(redis_keyspace_hits_total[12h] offset 1h) / (increase(redis_keyspace_hits_total[12h] offset 1h) + increase(redis_keyspace_misses_total[12h] offset 1h))) - 0.20) and on (namespace, pod, instance) redis_instance_info{maxmemory_policy!="noeviction"}
+              instance: "10.0.0.2:9121"
+              namespace: "monitoring"
+              pod: "cache-exporter"
+            exp_annotations:
+              summary: "Redis keyspace hit ratio is low"
+              description: "Redis keyspace hit ratio is below 80% on 10.0.0.2:9121 with more than 10 key lookups per second, and either keys are being evicted (the cache is too small for its working set) or the ratio has dropped 20+ points below its own last-12h normal (e.g. a deploy, key-naming or TTL change). Redis is not serving a large enough share of requested keys from memory, so applications may fall back to databases, APIs, or recomputation more often. This can increase upstream latency, overload backing stores, reduce cache value, and amplify incidents during traffic spikes. A permanently low but stable ratio with no evictions does not fire. Only evaluated for Redis instances configured as caches (an eviction policy other than noeviction)."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/redis.yaml#rediskeyspacehitratiolow"
+
+  # ============================================================
+  # RedisKeyspaceHitRatioLow: positive — case 2: sudden drop. Ratio is 90% for 13h,
+  # then falls to 40% (e.g. a bad deploy), no evictions. 40% is 50 points below the
+  # last-12h normal, so it fires; before the drop it is silent.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'redis_keyspace_hits_total{instance="10.0.0.3:9121",namespace="monitoring",pod="session-exporter"}'
+        values: '0+1080x780 842880+480x59'
+      - series: 'redis_keyspace_misses_total{instance="10.0.0.3:9121",namespace="monitoring",pod="session-exporter"}'
+        values: '0+120x780 94320+720x59'
+      - series: 'redis_evicted_keys_total{instance="10.0.0.3:9121",namespace="monitoring",pod="session-exporter"}'
+        values: '0x840'
+      - series: 'redis_instance_info{instance="10.0.0.3:9121",namespace="monitoring",pod="session-exporter",maxmemory_policy="allkeys-lru"}'
+        values: '1x840'
+    alert_rule_test:
+      - eval_time: 770m
+        alertname: RedisKeyspaceHitRatioLow
+        exp_alerts: []
+      - eval_time: 800m
+        alertname: RedisKeyspaceHitRatioLow
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              notify_every: "1h"
+              tech_stack: redis
+              signal: cause
+              category: data
+              runbook: runbooks/databases/redis.yaml
+              query: ((rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))) < 0.80 and (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m])) > 10) and on (namespace, pod, instance) (rate(redis_evicted_keys_total[10m]) > 0 or (rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))) < (increase(redis_keyspace_hits_total[12h] offset 1h) / (increase(redis_keyspace_hits_total[12h] offset 1h) + increase(redis_keyspace_misses_total[12h] offset 1h))) - 0.20) and on (namespace, pod, instance) redis_instance_info{maxmemory_policy!="noeviction"}
+              instance: "10.0.0.3:9121"
+              namespace: "monitoring"
+              pod: "session-exporter"
+            exp_annotations:
+              summary: "Redis keyspace hit ratio is low"
+              description: "Redis keyspace hit ratio is below 80% on 10.0.0.3:9121 with more than 10 key lookups per second, and either keys are being evicted (the cache is too small for its working set) or the ratio has dropped 20+ points below its own last-12h normal (e.g. a deploy, key-naming or TTL change). Redis is not serving a large enough share of requested keys from memory, so applications may fall back to databases, APIs, or recomputation more often. This can increase upstream latency, overload backing stores, reduce cache value, and amplify incidents during traffic spikes. A permanently low but stable ratio with no evictions does not fire. Only evaluated for Redis instances configured as caches (an eviction policy other than noeviction)."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/redis.yaml#rediskeyspacehitratiolow"
+
+  # ============================================================
+  # RedisKeyspaceHitRatioLow: negative — noeviction instance (used as a data store,
+  # not a cache) is never evaluated, even with a low ratio and evictions.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'redis_keyspace_hits_total{instance="10.0.0.4:9121",namespace="monitoring",pod="store-exporter"}'
+        values: '0+600x30'
+      - series: 'redis_keyspace_misses_total{instance="10.0.0.4:9121",namespace="monitoring",pod="store-exporter"}'
+        values: '0+600x30'
+      - series: 'redis_evicted_keys_total{instance="10.0.0.4:9121",namespace="monitoring",pod="store-exporter"}'
+        values: '0+60x30'
+      - series: 'redis_instance_info{instance="10.0.0.4:9121",namespace="monitoring",pod="store-exporter",maxmemory_policy="noeviction"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: RedisKeyspaceHitRatioLow
+        exp_alerts: []

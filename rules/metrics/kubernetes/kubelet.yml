@@ -66,7 +66,10 @@ groups:
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/kubelet.yaml"
 
       - alert: KubeletDiskPressure
-        expr: kube_node_status_condition{condition="DiskPressure",status="true"} == 1
+        # max_over_time bridges the gaps between short, repeated DiskPressure episodes
+        # (each held ~5m by kubelet's eviction-pressure-transition-period), which a
+        # plain `== 1 for: 5m` misses. Any DiskPressure means kubelet is evicting pods.
+        expr: max_over_time(kube_node_status_condition{condition="DiskPressure",status="true"}[15m]) == 1
         for: 5m
         labels:
           sourceType: metric
@@ -76,12 +79,13 @@ groups:
           signal: cause
           category: node
           runbook: runbooks/kubernetes/kubelet.yaml
-          query: kube_node_status_condition{condition="DiskPressure",status="true"} == 1
+          query: max_over_time(kube_node_status_condition{condition="DiskPressure",status="true"}[15m]) == 1
         annotations:
           summary: "node DiskPressure: node={{ $labels.node }} cluster={{ $labels.rtf_cluster_id }} env={{ $labels.rtf_env }}"
-          description: "Node {{ $labels.node }} is under DiskPressure for >5m. Context: cluster={{ $labels.rtf_cluster_id }},
-            env={{ $labels.rtf_env }}, service={{ $labels.rtf_service }}. Pod eviction risk is high; inspect image cache growth,
-            container logs, and ephemeral volume usage."
+          description: "Node {{ $labels.node }} has been under DiskPressure, continuously or repeatedly, within the last 15m
+            (kubelet holds each DiskPressure episode ~5m, so short repeated episodes are caught here). Context:
+            cluster={{ $labels.rtf_cluster_id }}, env={{ $labels.rtf_env }}, service={{ $labels.rtf_service }}. Pod eviction
+            risk is high; inspect image cache growth, container logs, and ephemeral volume usage."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/kubelet.yaml"
 
       - alert: KubeletPIDPressure

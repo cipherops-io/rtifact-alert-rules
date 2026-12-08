@@ -360,3 +360,151 @@ tests:
       - eval_time: 30m
         alertname: KubePodCPUNearLimit
         exp_alerts: []
+
+  # ============================================================
+  # KubeStatefulSetReplicasMismatch: positive — flapping replica (ALT-422 pattern).
+  # rs0-1 is evicted, comes back for ~2m, is evicted again. No single 10m gap exists
+  # (the old `!= ... for: 10m` rule never fires), but 12 of the last 30 minutes are
+  # degraded. The alert stays open while the pod is briefly ready again (t=18m).
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="cmtndata",statefulset="monitor-platform-mong-rs0"}'
+        values: '3x45'
+      - series: 'kube_statefulset_status_replicas_ready{namespace="cmtndata",statefulset="monitor-platform-mong-rs0"}'
+        values: '3x2 2x5 3x1 2x5 3x27'
+    alert_rule_test:
+      - eval_time: 13m
+        alertname: KubeStatefulSetReplicasMismatch
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: KubeStatefulSetReplicasMismatch
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              notify_every: "1h"
+              tech_stack: kubernetes
+              signal: symptom
+              category: rollout
+              runbook: runbooks/kubernetes/workloads.yaml
+              query: |
+                sum_over_time((kube_statefulset_status_replicas_ready < bool kube_statefulset_replicas)[30m:1m]) >= 10
+                and kube_statefulset_status_replicas_ready >= floor(kube_statefulset_replicas / 2) + 1
+              namespace: "cmtndata"
+              statefulset: "monitor-platform-mong-rs0"
+            exp_annotations:
+              summary: "statefulset replicas not ready: cmtndata/monitor-platform-mong-rs0"
+              description: "StatefulSet cmtndata/monitor-platform-mong-rs0 had fewer ready replicas than desired for 12 of the last 30 minutes; a majority of replicas is still ready. Context: cluster=, env=, service=monitor-platform-mong-rs0. The workload is running without full redundancy; check for repeated pod eviction/recreation (node DiskPressure/MemoryPressure), scheduling, and PVC issues."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
+      # Majority (2 of 3) was always ready: quorum alert must stay silent.
+      - eval_time: 18m
+        alertname: KubeStatefulSetQuorumLost
+        exp_alerts: []
+      # Degraded minutes have aged out of the 30m window: resolved.
+      - eval_time: 45m
+        alertname: KubeStatefulSetReplicasMismatch
+        exp_alerts: []
+
+  # ============================================================
+  # KubeStatefulSetReplicasMismatch: negative — single brief pod restart (4m degraded)
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="prod",statefulset="kafka"}'
+        values: '3x40'
+      - series: 'kube_statefulset_status_replicas_ready{namespace="prod",statefulset="kafka"}'
+        values: '3x5 2x3 3x31'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: KubeStatefulSetReplicasMismatch
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: KubeStatefulSetReplicasMismatch
+        exp_alerts: []
+
+  # ============================================================
+  # KubeStatefulSetQuorumLost: positive — 1 of 3 ready (majority lost);
+  # the warning-level Mismatch alert must not fire alongside it.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="prod",statefulset="mongo-rs0"}'
+        values: '3x20'
+      - series: 'kube_statefulset_status_replicas_ready{namespace="prod",statefulset="mongo-rs0"}'
+        values: '3x2 1x18'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: KubeStatefulSetQuorumLost
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: KubeStatefulSetQuorumLost
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: critical
+              priority: P1
+              notify_every: "15m"
+              tech_stack: kubernetes
+              signal: symptom
+              category: rollout
+              runbook: runbooks/kubernetes/workloads.yaml
+              query: |
+                kube_statefulset_status_replicas_ready < floor(kube_statefulset_replicas / 2) + 1
+                and kube_statefulset_replicas > 0
+              namespace: "prod"
+              statefulset: "mongo-rs0"
+            exp_annotations:
+              summary: "statefulset lost majority: prod/mongo-rs0 ready=1"
+              description: "StatefulSet prod/mongo-rs0 has only 1 ready replicas, fewer than a majority of desired, for >5m. Context: cluster=, env=, service=mongo-rs0. Quorum-based workloads (MongoDB, Kafka, ZooKeeper, etcd) may be unable to elect a leader or accept writes; single-replica workloads are fully down."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
+      - eval_time: 15m
+        alertname: KubeStatefulSetReplicasMismatch
+        exp_alerts: []
+
+  # ============================================================
+  # KubeStatefulSetQuorumLost: positive — single-replica StatefulSet fully down
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="prod",statefulset="redis"}'
+        values: '1x15'
+      - series: 'kube_statefulset_status_replicas_ready{namespace="prod",statefulset="redis"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: KubeStatefulSetQuorumLost
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: critical
+              priority: P1
+              notify_every: "15m"
+              tech_stack: kubernetes
+              signal: symptom
+              category: rollout
+              runbook: runbooks/kubernetes/workloads.yaml
+              query: |
+                kube_statefulset_status_replicas_ready < floor(kube_statefulset_replicas / 2) + 1
+                and kube_statefulset_replicas > 0
+              namespace: "prod"
+              statefulset: "redis"
+            exp_annotations:
+              summary: "statefulset lost majority: prod/redis ready=0"
+              description: "StatefulSet prod/redis has only 0 ready replicas, fewer than a majority of desired, for >5m. Context: cluster=, env=, service=redis. Quorum-based workloads (MongoDB, Kafka, ZooKeeper, etcd) may be unable to elect a leader or accept writes; single-replica workloads are fully down."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
+
+  # ============================================================
+  # KubeStatefulSetQuorumLost: negative — scaled to zero on purpose
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_statefulset_replicas{namespace="prod",statefulset="batch-store"}'
+        values: '0x15'
+      - series: 'kube_statefulset_status_replicas_ready{namespace="prod",statefulset="batch-store"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: KubeStatefulSetQuorumLost
+        exp_alerts: []

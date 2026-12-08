@@ -1,0 +1,47 @@
+# Unit tests for rules/metrics/kubernetes/kubelet.yml
+rule_files:
+  - ../../rules/metrics/kubernetes/kubelet.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ============================================================
+  # KubeletDiskPressure: positive — DiskPressure flapping in ~5m episodes (ALT-422 node).
+  # No episode lasts 5m continuously, so the old `== 1 for: 5m` never fired.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_node_status_condition{node="ip-10-216-2-95",condition="DiskPressure",status="true"}'
+        values: '1x3 0x4 1x3 0x4 1x3 0x4'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: KubeletDiskPressure
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: critical
+              priority: P1
+              tech_stack: kubelet
+              signal: cause
+              category: node
+              runbook: runbooks/kubernetes/kubelet.yaml
+              query: max_over_time(kube_node_status_condition{condition="DiskPressure",status="true"}[15m]) == 1
+              node: "ip-10-216-2-95"
+              condition: "DiskPressure"
+              status: "true"
+            exp_annotations:
+              summary: "node DiskPressure: node=ip-10-216-2-95 cluster= env="
+              description: "Node ip-10-216-2-95 has been under DiskPressure, continuously or repeatedly, within the last 15m (kubelet holds each DiskPressure episode ~5m, so short repeated episodes are caught here). Context: cluster=, env=, service=. Pod eviction risk is high; inspect image cache growth, container logs, and ephemeral volume usage."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/kubelet.yaml"
+
+  # ============================================================
+  # KubeletDiskPressure: negative — no DiskPressure
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_node_status_condition{node="n1",condition="DiskPressure",status="true"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: KubeletDiskPressure
+        exp_alerts: []

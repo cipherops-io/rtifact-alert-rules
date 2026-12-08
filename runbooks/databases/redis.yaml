@@ -855,8 +855,10 @@ common_alerts:
       - step: 1
         title: "Confirm the low hit ratio and that there is enough traffic for it to be meaningful"
         description: >-
-          Fires when hits/(hits+misses) < 0.80 AND there is real traffic (the rule guards
-          hits+misses > 0). hit_ratio_pct is the ratio; lookup_rate is total key lookups/s (the
+          Fires when hits/(hits+misses) < 0.80 AND there is real traffic (hits+misses > 10/s)
+          AND the low ratio is explained by evictions (cache too small) OR by a drop of 20+
+          points below the instance's own last-12h ratio. A permanently low but stable ratio
+          with no evictions does not fire, so first say which trigger applies. hit_ratio_pct is the ratio; lookup_rate is total key lookups/s (the
           sample size); miss_rate is misses/s. Interpret: hit_ratio_pct < 80 with a healthy
           lookup_rate => Redis genuinely isn't serving enough requests from memory — applications
           fall back to the backing store more often (upstream latency/load). hit_ratio_pct low but

@@ -199,23 +199,38 @@ groups:
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/redis.yaml#redisevictedkeyshigh"
 
       - alert: RedisKeyspaceHitRatioLow
+        # A low hit ratio alone is not actionable: some workloads (e.g. Dragonfly in cache
+        # mode also used for queues/counters, or apps that probe for keys that are usually
+        # absent) sit far below 80% permanently. Fire only when the low ratio is explained by
+        #   1) evictions -- the cache is full and dropping keys (too small), or
+        #   2) a sudden drop -- ratio is 20+ points below its own last-12h normal
+        #      (offset 1h keeps a fresh drop out of the baseline).
+        # The baseline uses 12h, not days, because per-cluster VictoriaMetrics retains ~24h.
         expr: |
           (
             (
               rate(redis_keyspace_hits_total[5m])
               /
-              (
-                rate(redis_keyspace_hits_total[5m])
-                +
-                rate(redis_keyspace_misses_total[5m])
-              )
+              (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))
             ) < 0.80
             and
+            (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m])) > 10
+          )
+          and on (namespace, pod, instance)
+          (
+            rate(redis_evicted_keys_total[10m]) > 0
+            or
             (
               rate(redis_keyspace_hits_total[5m])
-              +
-              rate(redis_keyspace_misses_total[5m])
-            ) > 10
+              /
+              (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))
+            )
+            <
+            (
+              increase(redis_keyspace_hits_total[12h] offset 1h)
+              /
+              (increase(redis_keyspace_hits_total[12h] offset 1h) + increase(redis_keyspace_misses_total[12h] offset 1h))
+            ) - 0.20
           )
           and on (namespace, pod, instance)
           redis_instance_info{maxmemory_policy!="noeviction"}
@@ -229,10 +244,10 @@ groups:
           signal: cause
           category: data
           runbook: runbooks/databases/redis.yaml
-          query: ((rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))) < 0.80 and (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m])) > 10) and on (namespace, pod, instance) redis_instance_info{maxmemory_policy!="noeviction"}
+          query: ((rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))) < 0.80 and (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m])) > 10) and on (namespace, pod, instance) (rate(redis_evicted_keys_total[10m]) > 0 or (rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) + rate(redis_keyspace_misses_total[5m]))) < (increase(redis_keyspace_hits_total[12h] offset 1h) / (increase(redis_keyspace_hits_total[12h] offset 1h) + increase(redis_keyspace_misses_total[12h] offset 1h))) - 0.20) and on (namespace, pod, instance) redis_instance_info{maxmemory_policy!="noeviction"}
         annotations:
           summary: "Redis keyspace hit ratio is low"
-          description: "Redis keyspace hit ratio is below 80% on {{ $labels.instance }} with more than 10 key lookups per second. Redis is not serving a large enough share of requested keys from memory, so applications may fall back to databases, APIs, or recomputation more often. This can increase upstream latency, overload backing stores, reduce cache value, and amplify incidents during traffic spikes. Only evaluated for Redis instances configured as caches (an eviction policy other than noeviction)."
+          description: "Redis keyspace hit ratio is below 80% on {{ $labels.instance }} with more than 10 key lookups per second, and either keys are being evicted (the cache is too small for its working set) or the ratio has dropped 20+ points below its own last-12h normal (e.g. a deploy, key-naming or TTL change). Redis is not serving a large enough share of requested keys from memory, so applications may fall back to databases, APIs, or recomputation more often. This can increase upstream latency, overload backing stores, reduce cache value, and amplify incidents during traffic spikes. A permanently low but stable ratio with no evictions does not fire. Only evaluated for Redis instances configured as caches (an eviction policy other than noeviction)."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/redis.yaml#rediskeyspacehitratiolow"
 
       - alert: RedisTooManyConnections

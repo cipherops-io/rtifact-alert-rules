@@ -22,11 +22,14 @@ groups:
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/node-exporter.yaml"
 
       - alert: NodeFilesystemAlmostOutOfSpace
+        # Threshold must sit above kubelet's hard-eviction threshold (nodefs.available<10%):
+        # at <10% kubelet evicts pods/GCs images and frees space before a 30m `for:` elapses,
+        # so this warning would never fire ahead of evictions.
         expr: |
           (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"}
-            / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"}) < 0.10
+            / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"}) < 0.15
           and node_filesystem_readonly{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"} == 0
-        for: 30m
+        for: 15m
         labels:
           sourceType: metric
           severity: warning
@@ -37,13 +40,14 @@ groups:
           runbook: runbooks/kubernetes/node-exporter.yaml
           query: |
             (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"}
-              / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"}) < 0.10
+              / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"}) < 0.15
             and node_filesystem_readonly{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"} == 0
         annotations:
           summary: "filesystem space low: {{ $labels.instance }} {{ $labels.mountpoint }} free={{ $value | humanizePercentage }}"
           description: "Filesystem {{ $labels.mountpoint }} on {{ $labels.instance }} has only {{ $value | humanizePercentage
-            }} free capacity (threshold: <10% for 30m). Context: cluster={{ $labels.rtf_cluster_id }}, env={{ $labels.rtf_env
-            }}, service={{ $labels.rtf_service }}. Persistent low free space can cause pod write failures and kubelet pressure."
+            }} free capacity (threshold: <15% for 15m; kubelet hard-evicts pods at <10% nodefs.available). Context:
+            cluster={{ $labels.rtf_cluster_id }}, env={{ $labels.rtf_env }}, service={{ $labels.rtf_service }}. Persistent
+            low free space can cause pod write failures and kubelet pressure."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/node-exporter.yaml"
 
       - alert: NodeFilesystemOutOfSpace
