@@ -196,7 +196,7 @@
 | `RedisOutOfConfiguredMaxmemory` | critical | P1 | 2m | cause | `redis_memory_max_bytes > 0 and redis_memory_used_bytes / redis_memory_max_bytes…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisMemoryFragmentationHigh` | warning | P3 | 10m | cause | `redis_mem_fragmentation_ratio > 1.5` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisEvictedKeysHigh` | warning | P2 | 5m | cause | `rate(redis_evicted_keys_total[5m]) > 100` | [redis.yaml](runbooks/databases/redis.yaml) |
-| `RedisKeyspaceHitRatioLow` | warning | P2 | 10m | cause | `( rate(redis_keyspace_hits_total[5m]) / ( rate(redis_keyspace_hits_total[5m]) +…` | [redis.yaml](runbooks/databases/redis.yaml) |
+| `RedisKeyspaceHitRatioLow` | warning | P2 | 10m | cause | `( ( rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) …` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisTooManyConnections` | warning | P2 | 2m | cause | `redis_config_maxclients > 0 and redis_connected_clients / redis_config_maxclien…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisConnectedClientsHigh` | warning | P2 | 5m | cause | `redis_config_maxclients > 0 and redis_connected_clients / redis_config_maxclien…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisRejectedConnections` | warning | P2 | 1m | symptom | `increase(redis_rejected_connections_total[1m]) > 5` | [redis.yaml](runbooks/databases/redis.yaml) |
