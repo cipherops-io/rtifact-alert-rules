@@ -2040,7 +2040,10 @@ common_alerts:
           evidence is unknown, never zero. Evaluate the condition at the incident time as well as at the
           latest time; an instant true result alone does not prove the rule's for duration. Use the range
           of the signal to separate the original incident from present recovery. This P2 rule requires
-          increase(index_failed_total[10m]) >= 5 to hold for 5 minutes. Select the firing index among
+          increase(index_failed_total[10m]) >= 5 to hold for 5 minutes, computed per cluster and index
+          with the exporter's pod/instance labels removed, so an exporter pod replacement does not count
+          as new failures. A raw per-instance increase can show such a jump; check whether the exporter
+          pod changed before treating it as failures. Select the firing index among
           the returned series. The index-level total covers the exporter's represented shard copies; it
           is not a deduplicated count of client requests or permanently lost documents. Raw totals are
           lifetime evidence only. Index deletion/recreation, shard movement, resets and collection gaps
@@ -2058,7 +2061,8 @@ common_alerts:
             params:
               queries:
                 - name: indexing_failures_rule_condition
-                  query: 'increase(elasticsearch_index_stats_indexing_index_failed_total{instance="$instance"}[10m])
+                  query: 'increase((max by (rtf_cluster_id, cluster, index) (elasticsearch_index_stats_indexing_index_failed_total
+                    and on (cluster) elasticsearch_index_stats_indexing_index_failed_total{instance="$instance"}))[10m:1m])
                     >= 5'
                 - name: indexing_failures_signal_sample_age_seconds
                   unit: s

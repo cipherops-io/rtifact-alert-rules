@@ -347,30 +347,32 @@ tests:
               runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouptotallaghigh"
 
   # ============================================================
-  # KafkaConsumerGroupLagIncreasingFast: +15000 over 15m (for: 15m)
-  # Condition true from 11m; fires at 11m + 15m = 26m
+  # KafkaConsumerGroupLagIncreasingFast: delta(lag[15m]) > 10000 (for: 15m)
+  # "growing": +1000/min, so the condition holds from about 11m and the
+  # alert fires 15m later.
+  # "draining": high lag that only falls. increase() read every fall as a
+  # counter reset and fired; delta() is negative, so it must stay silent.
   # ============================================================
   - interval: 1m
     input_series:
-      - series: 'kafka_consumergroup_lag_sum{consumergroup="ingest"}'
-        values: '0+1000x27'
-    alert_rule_test:
-      - eval_time: 26m
-        alertname: KafkaConsumerGroupLagIncreasingFast
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              priority: P2
-              notify_every: "30m"
-              tech_stack: kafka
-              signal: cause
-              category: messaging
-              runbook: runbooks/messaging/kafka.yaml
-              consumergroup: "ingest"
-            exp_annotations:
-              summary: "Kafka consumer group lag is increasing fast"
-              description: "Consumer group ingest lag grew by 15000 messages in 15m — the consumer is falling behind quickly."
-              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouplagincreasingfast"
+      - series: 'kafka_consumergroup_lag{consumergroup="ingest",topic="events",partition="0"}'
+        values: '0+1000x40'
+      - series: 'kafka_consumergroup_lag{consumergroup="batch",topic="consent",partition="0"}'
+        values: '90000-2000x40'
+    promql_expr_test:
+      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
+        eval_time: 20m
+        exp_samples: []
+      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
+        eval_time: 30m
+        exp_samples:
+          - labels: '{alertname="KafkaConsumerGroupLagIncreasingFast",consumergroup="ingest",topic="events"}'
+            value: 1
+      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast"})
+        eval_time: 40m
+        exp_samples:
+          - labels: '{alertname="KafkaConsumerGroupLagIncreasingFast",consumergroup="ingest",topic="events"}'
+            value: 1
 
   # ============================================================
   # KafkaConsumerGroupNoMembersWithLag: members==0 AND lag_sum>0

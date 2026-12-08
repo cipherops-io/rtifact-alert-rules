@@ -420,3 +420,34 @@ tests:
         exp_samples:
           - labels: '{alertname="ElasticsearchScrapeSlow",instance="exporter:9114"}'
             value: 1
+  - name: Indexing failures ignore an exporter pod swap and keep the new exporter's labels
+    # The exporter pod is replaced at 10m: a new series with a different instance/pod
+    # starts at the same counter value. That is not a failure. "swapOnly" ends with a
+    # stale marker. "swapThenFailures" just stops (pod killed), so old and new series
+    # overlap for the 5m lookback, and it gets 10 real failures at 12m, inside that
+    # overlap: exactly one alert, carrying the new exporter's labels. promtool
+    # uses Prometheus increase(), which never counted a new series' first sample, so
+    # this case documents the label handling; the VictoriaMetrics phantom itself was
+    # seen in compro on 2026-12-08.
+    interval: 30s
+    input_series:
+      - series: elasticsearch_index_stats_indexing_index_failed_total{cluster="production",instance="exporter-old:9114",pod="exporter-old",rtf_cluster_id="client-a",index="swapOnly"}
+        values: 100+0x19 stale
+      - series: elasticsearch_index_stats_indexing_index_failed_total{cluster="production",instance="exporter-new:9114",pod="exporter-new",rtf_cluster_id="client-a",index="swapOnly"}
+        values: _x20 100+0x40
+      - series: elasticsearch_index_stats_indexing_index_failed_total{cluster="production",instance="exporter-old:9114",pod="exporter-old",rtf_cluster_id="client-a",index="swapThenFailures"}
+        values: 100+0x19
+      - series: elasticsearch_index_stats_indexing_index_failed_total{cluster="production",instance="exporter-new:9114",pod="exporter-new",rtf_cluster_id="client-a",index="swapThenFailures"}
+        values: _x20 100+0x3 110+0x36
+    promql_expr_test:
+      - expr: sum by (alertname, index, instance, pod) (ALERTS{alertname="ElasticsearchIndexingFailures"})
+        eval_time: 11m30s
+        exp_samples: []
+      - expr: sum by (alertname, index, instance, pod) (ALERTS{alertname="ElasticsearchIndexingFailures",alertstate="firing"})
+        eval_time: 18m
+        exp_samples:
+          - labels: '{alertname="ElasticsearchIndexingFailures",index="swapThenFailures",instance="exporter-new:9114",pod="exporter-new"}'
+            value: 1
+      - expr: sum by (alertname, index) (ALERTS{alertname="ElasticsearchIndexingFailures",alertstate="firing"})
+        eval_time: 24m
+        exp_samples: []

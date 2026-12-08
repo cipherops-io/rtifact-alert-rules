@@ -252,10 +252,13 @@ groups:
           description: "Consumer group {{ $labels.consumergroup }} has total lag of {{ $value }} messages across its subscribed topics for more than 5 minutes. This means the group as a whole is falling behind, even if lag may be distributed across multiple topics or partitions. Check consumer pod health, processing latency, rebalance activity, per-topic and per-partition lag, downstream dependency latency, and recent deployments."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouptotallaghigh"
 
+      # Lag is a gauge, not a counter: it falls as consumers catch up. increase()
+      # reads every fall as a counter reset and adds it back as growth, so it fired
+      # while lag was draining. delta() is the plain "now minus 15m ago" change.
       - alert: KafkaConsumerGroupLagIncreasingFast
         expr: |
           sum by (consumergroup, topic) (
-            increase(kafka_consumergroup_lag[15m])
+            delta(kafka_consumergroup_lag[15m])
           ) > 10000
         for: 15m
         labels:
@@ -267,10 +270,10 @@ groups:
           signal: cause
           category: messaging
           runbook: runbooks/messaging/kafka.yaml
-          query: sum by (consumergroup, topic) (increase(kafka_consumergroup_lag[15m])) > 10000
+          query: sum by (consumergroup, topic) (delta(kafka_consumergroup_lag[15m])) > 10000
         annotations:
           summary: "Kafka consumer lag is increasing quickly"
-          description: "Consumer group {{ $labels.consumergroup }} on topic {{ $labels.topic }} accumulated an additional {{ $value }} messages of lag over the last 15 minutes. The consumer is falling behind faster than it can recover, often due to increased producer traffic, reduced consumer throughput, consumer deployment regression, downstream latency, rebalance activity, or stuck partitions. Compare producer ingress rate with consumer processing rate and check recent deployments, processing duration, errors, and per-partition lag."
+          description: "Consumer group {{ $labels.consumergroup }} on topic {{ $labels.topic }} has {{ $value }} more messages of lag than 15 minutes ago. The consumer is falling behind faster than it can recover, often due to increased producer traffic, reduced consumer throughput, consumer deployment regression, downstream latency, rebalance activity, or stuck partitions. Compare producer ingress rate with consumer processing rate and check recent deployments, processing duration, errors, and per-partition lag."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouplagincreasingfast"
 
       - alert: KafkaConsumerGroupNoMembersWithLag
