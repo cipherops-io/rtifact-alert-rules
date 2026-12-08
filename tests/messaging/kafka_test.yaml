@@ -351,48 +351,50 @@ tests:
               description: "Consumer group stuck60k has 60000 messages of lag on topic orders, and the lag has not gone down over the last 10 minutes; this has held for 15 minutes. A backlog that is draining does not trigger this alert. Consumers are not keeping up with producers, so downstream processing may be delayed and systems depending on this consumer may see stale data. Check consumer pod health, restarts, logs, processing latency, rebalance activity, per-partition lag, downstream dependency latency, and recent deployments."
               runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouplaghigh"
 
-  # ============================================================
-  # KafkaConsumerGroupLagIncreasingFast: delta(lag[15m]) > 10000 AND
-  # delta(lag[10m]) >= 0 (for: 15m)
-  # "growing": +1000/min, so the condition holds from about 11m and the
-  # alert fires 15m later.
-  # "draining": high lag that only falls. increase() read every fall as a
-  # counter reset and fired; delta() is negative, so it must stay silent.
-  # "burst": jumps 0 -> 90000, then drains 1500/min (the compro consent_batch
-  # shape). Must never fire. In VictoriaMetrics the delta()-only rule fired on
-  # the real burst for about a minute (the jump stays in the 15m window for the
-  # whole 15m of "for"), which the 10m check prevents. promtool's delta()
-  # extrapolates differently and does not reproduce that minute, so here this
-  # case is a regression guard rather than proof of the 10m check.
-  # ============================================================
-  - interval: 1m
-    input_series:
-      - series: 'kafka_consumergroup_lag{consumergroup="ingest",topic="events",partition="0"}'
-        values: '0+1000x40'
-      - series: 'kafka_consumergroup_lag{consumergroup="batch",topic="consent",partition="0"}'
-        values: '90000-2000x40'
-      - series: 'kafka_consumergroup_lag{consumergroup="burst",topic="consent",partition="0"}'
-        values: '0 90000-1500x39'
-    promql_expr_test:
-      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
-        eval_time: 16m
-        exp_samples: []
-      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
-        eval_time: 17m
-        exp_samples: []
-      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
-        eval_time: 20m
-        exp_samples: []
-      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
-        eval_time: 30m
-        exp_samples:
-          - labels: '{alertname="KafkaConsumerGroupLagIncreasingFast",consumergroup="ingest",topic="events"}'
-            value: 1
-      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast"})
-        eval_time: 40m
-        exp_samples:
-          - labels: '{alertname="KafkaConsumerGroupLagIncreasingFast",consumergroup="ingest",topic="events"}'
-            value: 1
+  # KafkaConsumerGroupLagIncreasingFast is disabled in the rules (it duplicated
+  # KafkaConsumerGroupLagHigh); its test is kept, commented out, with it.
+#  # ============================================================
+#  # KafkaConsumerGroupLagIncreasingFast: delta(lag[15m]) > 10000 AND
+#  # delta(lag[10m]) >= 0 (for: 15m)
+#  # "growing": +1000/min, so the condition holds from about 11m and the
+#  # alert fires 15m later.
+#  # "draining": high lag that only falls. increase() read every fall as a
+#  # counter reset and fired; delta() is negative, so it must stay silent.
+#  # "burst": jumps 0 -> 90000, then drains 1500/min (the compro consent_batch
+#  # shape). Must never fire. In VictoriaMetrics the delta()-only rule fired on
+#  # the real burst for about a minute (the jump stays in the 15m window for the
+#  # whole 15m of "for"), which the 10m check prevents. promtool's delta()
+#  # extrapolates differently and does not reproduce that minute, so here this
+#  # case is a regression guard rather than proof of the 10m check.
+#  # ============================================================
+#  - interval: 1m
+#    input_series:
+#      - series: 'kafka_consumergroup_lag{consumergroup="ingest",topic="events",partition="0"}'
+#        values: '0+1000x40'
+#      - series: 'kafka_consumergroup_lag{consumergroup="batch",topic="consent",partition="0"}'
+#        values: '90000-2000x40'
+#      - series: 'kafka_consumergroup_lag{consumergroup="burst",topic="consent",partition="0"}'
+#        values: '0 90000-1500x39'
+#    promql_expr_test:
+#      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
+#        eval_time: 16m
+#        exp_samples: []
+#      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
+#        eval_time: 17m
+#        exp_samples: []
+#      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
+#        eval_time: 20m
+#        exp_samples: []
+#      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
+#        eval_time: 30m
+#        exp_samples:
+#          - labels: '{alertname="KafkaConsumerGroupLagIncreasingFast",consumergroup="ingest",topic="events"}'
+#            value: 1
+#      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast"})
+#        eval_time: 40m
+#        exp_samples:
+#          - labels: '{alertname="KafkaConsumerGroupLagIncreasingFast",consumergroup="ingest",topic="events"}'
+#            value: 1
 
   # ============================================================
   # KafkaConsumerGroupNoMembersWithLag: members==0 AND lag_sum>0

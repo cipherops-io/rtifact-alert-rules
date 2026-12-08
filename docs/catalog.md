@@ -387,7 +387,6 @@
 | `KafkaConsumerGroupLagHigh` | warning | P2 | 15m | cause | `sum by (consumergroup, topic) ( kafka_consumergroup_lag ) > 10000 and sum by (c…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaConsumerGroupLagCritical` | critical | P1 | 15m | symptom | `sum by (consumergroup, topic) ( kafka_consumergroup_lag ) > 50000 and sum by (c…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaConsumerGroupTotalLagHigh` | warning | P2 | 15m | cause | `sum by (consumergroup) ( kafka_consumergroup_lag ) > 10000 and sum by (consumer…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
-| `KafkaConsumerGroupLagIncreasingFast` | warning | P2 | 15m | cause | `sum by (consumergroup, topic) ( delta(kafka_consumergroup_lag[15m]) ) > 10000 a…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaConsumerGroupNoMembersWithLag` | critical | P1 | 5m | symptom | `( sum by (consumergroup) ( kafka_consumergroup_members ) == 0 ) and on (consume…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaTopicOffsetDecreased` | warning | P2 | 1m | symptom | `delta(kafka_topic_partition_current_offset[10m]) < 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaBrokerCountChanged` | warning | P2 | 5m | cause | `changes(kafka_brokers[15m]) > 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
@@ -557,4 +556,4 @@
 
 ---
 
-_369 alerts across 31 files in 8 categories._
+_368 alerts across 31 files in 8 categories._

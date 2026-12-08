@@ -273,36 +273,41 @@ groups:
           description: "Consumer group {{ $labels.consumergroup }} has total lag of {{ $value }} messages across its subscribed topics, and the total has not gone down over the last 10 minutes; this has held for 15 minutes. A backlog that is draining does not trigger this alert. This means the group as a whole is falling behind, even if lag may be distributed across multiple topics or partitions. Check consumer pod health, processing latency, rebalance activity, per-topic and per-partition lag, downstream dependency latency, and recent deployments."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouptotallaghigh"
 
-      # Lag is a gauge, not a counter: it falls as consumers catch up. increase()
-      # reads every fall as a counter reset and adds it back as growth, so it fired
-      # while lag was draining. delta() is the plain "now minus 15m ago" change.
-      # A burst's jump stays inside the 15m window for exactly the 15m of "for",
-      # so the same "not falling over the last 10m" check as the lag alerts is
-      # needed too; otherwise a burst that is already draining can still fire.
-      - alert: KafkaConsumerGroupLagIncreasingFast
-        expr: |
-          sum by (consumergroup, topic) (
-            delta(kafka_consumergroup_lag[15m])
-          ) > 10000
-          and
-          sum by (consumergroup, topic) (
-            delta(kafka_consumergroup_lag[10m])
-          ) >= 0
-        for: 15m
-        labels:
-          sourceType: metric
-          severity: warning
-          priority: P2
-          notify_every: "30m"
-          tech_stack: kafka
-          signal: cause
-          category: messaging
-          runbook: runbooks/messaging/kafka.yaml
-          query: sum by (consumergroup, topic) (delta(kafka_consumergroup_lag[15m])) > 10000 and sum by (consumergroup, topic) (delta(kafka_consumergroup_lag[10m])) >= 0
-        annotations:
-          summary: "Kafka consumer lag is increasing quickly"
-          description: "Consumer group {{ $labels.consumergroup }} on topic {{ $labels.topic }} has {{ $value }} more messages of lag than 15 minutes ago. The consumer is falling behind faster than it can recover, often due to increased producer traffic, reduced consumer throughput, consumer deployment regression, downstream latency, rebalance activity, or stuck partitions. Compare producer ingress rate with consumer processing rate and check recent deployments, processing duration, errors, and per-partition lag."
-          runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouplagincreasingfast"
+      # KafkaConsumerGroupLagIncreasingFast is disabled: with the "not falling over
+      # the last 10m" check it needs, it can only fire when KafkaConsumerGroupLagHigh
+      # fires for the same group and topic (lag that grew by more than 10000 is
+      # above 10000, and both share the 10m check and for: 15m), so it only added
+      # a duplicate alert. Its runbook entry is kept in case it is re-enabled.
+#      # Lag is a gauge, not a counter: it falls as consumers catch up. increase()
+#      # reads every fall as a counter reset and adds it back as growth, so it fired
+#      # while lag was draining. delta() is the plain "now minus 15m ago" change.
+#      # A burst's jump stays inside the 15m window for exactly the 15m of "for",
+#      # so the same "not falling over the last 10m" check as the lag alerts is
+#      # needed too; otherwise a burst that is already draining can still fire.
+#      - alert: KafkaConsumerGroupLagIncreasingFast
+#        expr: |
+#          sum by (consumergroup, topic) (
+#            delta(kafka_consumergroup_lag[15m])
+#          ) > 10000
+#          and
+#          sum by (consumergroup, topic) (
+#            delta(kafka_consumergroup_lag[10m])
+#          ) >= 0
+#        for: 15m
+#        labels:
+#          sourceType: metric
+#          severity: warning
+#          priority: P2
+#          notify_every: "30m"
+#          tech_stack: kafka
+#          signal: cause
+#          category: messaging
+#          runbook: runbooks/messaging/kafka.yaml
+#          query: sum by (consumergroup, topic) (delta(kafka_consumergroup_lag[15m])) > 10000 and sum by (consumergroup, topic) (delta(kafka_consumergroup_lag[10m])) >= 0
+#        annotations:
+#          summary: "Kafka consumer lag is increasing quickly"
+#          description: "Consumer group {{ $labels.consumergroup }} on topic {{ $labels.topic }} has {{ $value }} more messages of lag than 15 minutes ago. The consumer is falling behind faster than it can recover, often due to increased producer traffic, reduced consumer throughput, consumer deployment regression, downstream latency, rebalance activity, or stuck partitions. Compare producer ingress rate with consumer processing rate and check recent deployments, processing duration, errors, and per-partition lag."
+#          runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouplagincreasingfast"
 
       - alert: KafkaConsumerGroupNoMembersWithLag
         expr: |
