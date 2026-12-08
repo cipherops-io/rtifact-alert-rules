@@ -42,19 +42,19 @@
 | `ClickHouseReplicationQueueHigh` | warning | P2 | 15m | cause | `chi_clickhouse_metric_ReplicasMaxQueueSize > 100` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseReplicatedPartFetchFailures` | warning | P3 | 15m | cause | `( increase(chi_clickhouse_event_ReplicatedPartFailedFetches[15m]) / ( increase(…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseKeeperSessionUnstable` | warning | P2 | 5m | cause | `chi_clickhouse_metric_ZooKeeperSession > 1` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
-| `ClickHouseKeeperHardwareExceptions` | warning | P2 | 5m | cause | `increase(chi_clickhouse_event_ZooKeeperHardwareExceptions[10m]) > 0 or ( (chi_c…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
+| `ClickHouseKeeperHardwareExceptions` | warning | P2 | 5m | cause | `increase(chi_clickhouse_event_ZooKeeperHardwareExceptions[10m]) > 5 or ( (chi_c…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseRejectedInserts` | critical | P1 | 2m | symptom | `increase(chi_clickhouse_event_RejectedInserts[10m]) > 0 or ( (chi_clickhouse_ev…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseDelayedInserts` | warning | P2 | 5m | symptom | `increase(chi_clickhouse_event_DelayedInserts[10m]) > 0 or ( (chi_clickhouse_eve…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseMaxPartCountForPartition` | warning | P2 | 15m | cause | `chi_clickhouse_metric_MaxPartCountForPartition > 100` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseDistributedFilesToInsertHigh` | warning | P2 | 15m | symptom | `chi_clickhouse_metric_DistributedFilesToInsert > 50` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
-| `ClickHouseSmallInsertBatches` | warning | P3 | 15m | cause | `increase(chi_clickhouse_event_InsertQuery[30m]) > 100 and increase(chi_clickhou…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
+| `ClickHouseSmallInsertBatches` | warning | P3 | 15m | cause | `( max by (chi, hostname, cluster, rtf_cluster_id, rtf_env, rtf_region, rtf_tena…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseTooManyRunningQueries` | warning | P2 | 5m | symptom | `( (chi_clickhouse_metric_Query - chi_clickhouse_metric_PendingAsyncInsert) or c…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseLongestRunningQuery` | warning | P3 | 5m | cause | `chi_clickhouse_metric_LongestRunningQuery > 600` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseQueryPreempted` | warning | P3 | 10m | symptom | `chi_clickhouse_metric_QueryPreempted > 0` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseTooManyConnections` | warning | P3 | 10m | cause | `sum without (__name__) ( {__name__=~"chi_clickhouse_metric_(HTTPConnection\|TCPC…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseDiskSpaceLow` | critical | P1 | 10m | cause | `chi_clickhouse_metric_DiskFreeBytes / chi_clickhouse_metric_DiskTotalBytes < 0.1` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseDiskWillFillWithin24h` | warning | P2 | 30m | cause | `predict_linear(chi_clickhouse_metric_DiskFreeBytes[6h], 24 * 3600) < 0 and chi_…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
-| `ClickHouseDetachedPartsPresent` | warning | P2 | 15m | cause | `chi_clickhouse_metric_DetachedParts{reason!="detached_by_user"} > 0` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
+| `ClickHouseDetachedPartsPresent` | warning | P2 | 15m | cause | `( sum by (chi, hostname, database, table, reason) ( chi_clickhouse_metric_Detac…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 | `ClickHouseNetworkErrors` | warning | P3 | 5m | cause | `increase(chi_clickhouse_metric_SystemErrors_NETWORK_ERROR[10m]) > 5 or increase…` | [clickhouse.yaml](runbooks/databases/clickhouse.yaml) |
 
 ### `rules/metrics/databases/cnpg.yml`
@@ -76,7 +76,7 @@
 | `CNPGClusterReplicationSlotWALRetainedCritical` | critical | P1 | 5m | cause | `cnpg_pg_replication_slots_pg_wal_lsn_diff > 10737418240` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterReplicaWALReceiverDown` | critical | P1 | 2m | symptom | `(cnpg_pg_replication_in_recovery == 1) and on (cnpg_cluster, namespace, pod) (c…` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterBackupOverdue` | warning | P2 | 5m | cause | `(time() - cnpg_collector_last_available_backup_timestamp > 86400) and (cnpg_col…` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
-| `CNPGClusterLastBackupFailed` | critical | P1 | 5m | symptom | `cnpg_collector_last_failed_backup_timestamp > cnpg_collector_last_available_bac…` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
+| `CNPGClusterLastBackupFailed` | critical | P1 | 5m | symptom | `( barman_cloud_cloudnative_pg_io_last_failed_backup_timestamp > barman_cloud_cl…` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterManualSwitchoverRequired` | critical | P1 | 1m | symptom | `cnpg_collector_manual_switchover_required > 0` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterFenced` | critical | P1 | 1m | symptom | `cnpg_collector_fencing_on > 0` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterMetricsCollectionFailing` | warning | P3 | 5m | cause | `cnpg_collector_last_collection_error > 0` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
@@ -98,7 +98,7 @@
 | `ElasticsearchJVMHeapHigh` | warning | P2 | 10m | cause | `elasticsearch_jvm_memory_used_bytes{area="heap"} / elasticsearch_jvm_memory_max…` | [elasticsearch.yaml](runbooks/databases/elasticsearch.yaml) |
 | `ElasticsearchCircuitBreakerTripped` | warning | P2 | 5m | symptom | `increase(elasticsearch_breakers_tripped[10m]) >= 3` | [elasticsearch.yaml](runbooks/databases/elasticsearch.yaml) |
 | `ElasticsearchThreadPoolRejections` | warning | P2 | 5m | symptom | `( rate(elasticsearch_thread_pool_rejected_count{type=~"search\|search_coordinati…` | [elasticsearch.yaml](runbooks/databases/elasticsearch.yaml) |
-| `ElasticsearchIndexingFailures` | warning | P2 | 5m | symptom | `increase(elasticsearch_index_stats_indexing_index_failed_total[10m]) >= 5` | [elasticsearch.yaml](runbooks/databases/elasticsearch.yaml) |
+| `ElasticsearchIndexingFailures` | warning | P2 | 5m | symptom | `( increase((max by (rtf_cluster_id, cluster, index) (elasticsearch_index_stats_…` | [elasticsearch.yaml](runbooks/databases/elasticsearch.yaml) |
 | `ElasticsearchClusterTasksDelayed` | warning | P2 | 5m | cause | `elasticsearch_cluster_health_task_max_waiting_in_queue_millis / 1000 > 60` | [elasticsearch.yaml](runbooks/databases/elasticsearch.yaml) |
 
 ### `rules/metrics/databases/mongodb.yml`
@@ -196,7 +196,7 @@
 | `RedisOutOfConfiguredMaxmemory` | critical | P1 | 2m | cause | `redis_memory_max_bytes > 0 and redis_memory_used_bytes / redis_memory_max_bytes…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisMemoryFragmentationHigh` | warning | P3 | 10m | cause | `redis_mem_fragmentation_ratio > 1.5` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisEvictedKeysHigh` | warning | P2 | 5m | cause | `rate(redis_evicted_keys_total[5m]) > 100` | [redis.yaml](runbooks/databases/redis.yaml) |
-| `RedisKeyspaceHitRatioLow` | warning | P2 | 10m | cause | `( ( rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) …` | [redis.yaml](runbooks/databases/redis.yaml) |
+| `RedisKeyspaceHitRatioLow` | warning | P2 | 10m | cause | `( ( rate(redis_keyspace_hits_total[5m]) / ( rate(redis_keyspace_hits_total[5m])…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisTooManyConnections` | warning | P2 | 2m | cause | `redis_config_maxclients > 0 and redis_connected_clients / redis_config_maxclien…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisConnectedClientsHigh` | warning | P2 | 5m | cause | `redis_config_maxclients > 0 and redis_connected_clients / redis_config_maxclien…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisRejectedConnections` | warning | P2 | 1m | symptom | `increase(redis_rejected_connections_total[1m]) > 5` | [redis.yaml](runbooks/databases/redis.yaml) |
@@ -352,7 +352,7 @@
 | `KubePodCrashLooping` | critical | P1 | 5m | symptom | `max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePodOOMKilled` | critical | P1 | 0m | symptom | `increase(kube_pod_container_status_restarts_total[10m]) > 0 and on(namespace, p…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeContainerRestartingFrequently` | warning | P2 | 5m | symptom | `increase( (max by (rtf_cluster_id, rtf_env, namespace, pod, container) (kube_po…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
-| `KubePodCPUThrottlingHigh` | warning | P2 | 10m | cause | `( sum by (rtf_cluster_id, rtf_env, namespace, pod, container) ( rate(container_…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
+| `KubePodCPUThrottlingHigh` | warning | P2 | 10m | cause | `( ( sum by (rtf_cluster_id, rtf_env, namespace, pod, container) ( rate(containe…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePodCPUNearLimit` | warning | P3 | 15m | cause | `( max by (rtf_cluster_id, rtf_env, namespace, pod, container) ( rate(container_…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeContainerWaiting` | warning | P2 | 1h | cause | `kube_pod_container_status_waiting_reason{reason!="ContainerCreating"} == 1` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePodNotReady` | warning | P2 | 15m | symptom | `kube_pod_status_ready{condition="true"} == 0 unless on(namespace, pod) kube_pod…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
@@ -369,7 +369,7 @@
 | `KubePersistentVolumeError` | critical | P1 | 10m | symptom | `kube_persistentvolume_status_phase{phase=~"Failed\|Lost\|Pending"} == 1` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePVCFillingUp` | warning | P2 | 15m | cause | `kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePVCCriticalFull` | critical | P1 | 5m | cause | `kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
-| `KubeHpaMaxedOut` | warning | P2 | 15m | cause | `kube_horizontalpodautoscaler_status_desired_replicas >= kube_horizontalpodautos…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
+| `KubeHpaMaxedOut` | warning | P2 | 15m | cause | `( kube_horizontalpodautoscaler_status_desired_replicas >= kube_horizontalpodaut…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 
 ## messaging
 
@@ -382,13 +382,12 @@
 | `KafkaOfflinePartitions` | critical | P0 | 1m | symptom | `kafka_offline_partitions > 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaUnderReplicatedPartitions` | critical | P1 | 5m | cause | `kafka_under_replicated_partitions > 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaTopicUnderReplicatedPartition` | critical | P1 | 5m | cause | `sum by (topic) ( kafka_topic_partition_under_replicated_partition ) > 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
-| `KafkaTopicInSyncReplicasBelowThree` | warning | P2 | 5m | cause | `min by (topic) ( kafka_topic_partition_in_sync_replica ) < 3` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
+| `KafkaTopicInSyncReplicasBelowThree` | warning | P2 | 5m | cause | `count by (namespace, topic) ( kafka_topic_partition_in_sync_replica < kafka_top…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaPartitionLeaderMissing` | critical | P0 | 1m | symptom | `kafka_topic_partition_leader < 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaPreferredLeaderImbalance` | warning | P2 | 30m | cause | `sum by (topic) ( kafka_topic_partition_leader_is_preferred == 0 ) > 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
-| `KafkaConsumerGroupLagHigh` | warning | P2 | 10m | cause | `sum by (consumergroup, topic) ( kafka_consumergroup_lag ) > 10000` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
-| `KafkaConsumerGroupLagCritical` | critical | P1 | 10m | symptom | `sum by (consumergroup, topic) ( kafka_consumergroup_lag ) > 50000` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
-| `KafkaConsumerGroupTotalLagHigh` | warning | P2 | 5m | cause | `sum by (consumergroup) ( kafka_consumergroup_lag ) > 10000` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
-| `KafkaConsumerGroupLagIncreasingFast` | warning | P2 | 15m | cause | `sum by (consumergroup, topic) ( increase(kafka_consumergroup_lag[15m]) ) > 10000` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
+| `KafkaConsumerGroupLagHigh` | warning | P2 | 15m | cause | `sum by (consumergroup, topic) ( kafka_consumergroup_lag ) > 10000 and sum by (c…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
+| `KafkaConsumerGroupLagCritical` | critical | P1 | 15m | symptom | `sum by (consumergroup, topic) ( kafka_consumergroup_lag ) > 50000 and sum by (c…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
+| `KafkaConsumerGroupTotalLagHigh` | warning | P2 | 15m | cause | `sum by (consumergroup) ( kafka_consumergroup_lag ) > 10000 and sum by (consumer…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaConsumerGroupNoMembersWithLag` | critical | P1 | 5m | symptom | `( sum by (consumergroup) ( kafka_consumergroup_members ) == 0 ) and on (consume…` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaTopicOffsetDecreased` | warning | P2 | 1m | symptom | `delta(kafka_topic_partition_current_offset[10m]) < 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
 | `KafkaBrokerCountChanged` | warning | P2 | 5m | cause | `changes(kafka_brokers[15m]) > 0` | [kafka.yaml](runbooks/messaging/kafka.yaml) |
