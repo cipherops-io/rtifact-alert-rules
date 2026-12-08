@@ -1299,7 +1299,7 @@ common_alerts:
       - "If exit was clean (Completed/0), confirm whether the workload is actually long-running or was mistakenly shipped as a Deployment instead of a Job/CronJob."
 
   - name: "KubeStatefulSetReplicasMismatch"
-    patterns: ["KubeStatefulSetReplicasMismatch", "statefulset not ready", "statefulset replicas not ready"]
+    patterns: ["KubeStatefulSetReplicasMismatch", "KubeStatefulSetQuorumLost", "statefulset not ready", "statefulset replicas not ready", "statefulset lost majority"]
     priority: P1
     diagnostic_steps:
       - step: 1

@@ -270,8 +270,42 @@ groups:
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
 
       - alert: KubeStatefulSetReplicasMismatch
-        expr: kube_statefulset_status_replicas_ready != kube_statefulset_replicas
-        for: 10m
+        # Degraded: a replica has been missing for >=10 of the last 30 minutes while a
+        # majority is still ready. Counting minutes in a window (instead of `for: 10m`)
+        # keeps the alert open through flapping pods (repeated eviction/recreation),
+        # which a continuous `for:` resets on every brief recovery.
+        # Majority loss is handled by KubeStatefulSetQuorumLost (critical).
+        expr: |
+          sum_over_time((kube_statefulset_status_replicas_ready < bool kube_statefulset_replicas)[30m:1m]) >= 10
+          and kube_statefulset_status_replicas_ready >= floor(kube_statefulset_replicas / 2) + 1
+        for: 0m
+        labels:
+          sourceType: metric
+          severity: warning
+          priority: P2
+          notify_every: "1h"
+          tech_stack: kubernetes
+          signal: symptom
+          category: rollout
+          runbook: runbooks/kubernetes/workloads.yaml
+          query: |
+            sum_over_time((kube_statefulset_status_replicas_ready < bool kube_statefulset_replicas)[30m:1m]) >= 10
+            and kube_statefulset_status_replicas_ready >= floor(kube_statefulset_replicas / 2) + 1
+        annotations:
+          summary: "statefulset replicas not ready: {{ $labels.namespace }}/{{ $labels.statefulset }}"
+          description: "StatefulSet {{ $labels.namespace }}/{{ $labels.statefulset }} had fewer ready replicas than desired for
+            {{ $value }} of the last 30 minutes; a majority of replicas is still ready. Context: cluster={{ $labels.rtf_cluster_id }},
+            env={{ $labels.rtf_env }}, service={{ $labels.statefulset }}. The workload is running without full redundancy;
+            check for repeated pod eviction/recreation (node DiskPressure/MemoryPressure), scheduling, and PVC issues."
+          runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
+
+      - alert: KubeStatefulSetQuorumLost
+        # Broken: fewer than a majority (floor(desired/2)+1) of replicas are ready.
+        # For desired=1 this fires when the single replica is not ready.
+        expr: |
+          kube_statefulset_status_replicas_ready < floor(kube_statefulset_replicas / 2) + 1
+          and kube_statefulset_replicas > 0
+        for: 5m
         labels:
           sourceType: metric
           severity: critical
@@ -281,12 +315,15 @@ groups:
           signal: symptom
           category: rollout
           runbook: runbooks/kubernetes/workloads.yaml
-          query: kube_statefulset_status_replicas_ready != kube_statefulset_replicas
+          query: |
+            kube_statefulset_status_replicas_ready < floor(kube_statefulset_replicas / 2) + 1
+            and kube_statefulset_replicas > 0
         annotations:
-          summary: "statefulset replicas not ready: {{ $labels.namespace }}/{{ $labels.statefulset }}"
-          description: "StatefulSet {{ $labels.namespace }}/{{ $labels.statefulset }} has fewer ready replicas than desired for
-            >10m. Context: cluster={{ $labels.rtf_cluster_id }}, env={{ $labels.rtf_env }}, service={{ $labels.statefulset }}.
-            Stateful workloads may be operating without required quorum/redundancy."
+          summary: "statefulset lost majority: {{ $labels.namespace }}/{{ $labels.statefulset }} ready={{ $value }}"
+          description: "StatefulSet {{ $labels.namespace }}/{{ $labels.statefulset }} has only {{ $value }} ready replicas, fewer
+            than a majority of desired, for >5m. Context: cluster={{ $labels.rtf_cluster_id }}, env={{ $labels.rtf_env }},
+            service={{ $labels.statefulset }}. Quorum-based workloads (MongoDB, Kafka, ZooKeeper, etcd) may be unable to elect
+            a leader or accept writes; single-replica workloads are fully down."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
 
       - alert: KubeDaemonSetNotScheduled

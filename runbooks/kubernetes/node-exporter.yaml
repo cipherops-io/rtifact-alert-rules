@@ -37,7 +37,7 @@ common_alerts:
     escalation: "Platform monitoring owner if scrape coverage gap persists over one alert window."
 
   - name: "NodeFilesystemAlmostOutOfSpace"
-    patterns: ["NodeFilesystemAlmostOutOfSpace", "disk low warning", "filesystem below 10 percent"]
+    patterns: ["NodeFilesystemAlmostOutOfSpace", "disk low warning", "filesystem below 15 percent"]
     priority: P2
     diagnostic_steps:
       - step: 1

@@ -1,0 +1,61 @@
+# Unit tests for rules/metrics/kubernetes/node-exporter.yml
+rule_files:
+  - ../../rules/metrics/kubernetes/node-exporter.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ============================================================
+  # NodeFilesystemAlmostOutOfSpace: positive — 12% free, i.e. above kubelet's 10%
+  # hard-eviction line, where the warning must fire before evictions start.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{instance="10.216.2.95:9100",mountpoint="/",fstype="xfs"}'
+        values: '12x30'
+      - series: 'node_filesystem_size_bytes{instance="10.216.2.95:9100",mountpoint="/",fstype="xfs"}'
+        values: '100x30'
+      - series: 'node_filesystem_readonly{instance="10.216.2.95:9100",mountpoint="/",fstype="xfs"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: NodeFilesystemAlmostOutOfSpace
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: NodeFilesystemAlmostOutOfSpace
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              tech_stack: node-exporter
+              signal: cause
+              category: storage
+              runbook: runbooks/kubernetes/node-exporter.yaml
+              query: |
+                (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"}
+                  / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"}) < 0.15
+                and node_filesystem_readonly{fstype!~"tmpfs|fuse.lxcfs|squashfs|overlay"} == 0
+              instance: "10.216.2.95:9100"
+              mountpoint: "/"
+              fstype: "xfs"
+            exp_annotations:
+              summary: "filesystem space low: 10.216.2.95:9100 / free=12%"
+              description: "Filesystem / on 10.216.2.95:9100 has only 12% free capacity (threshold: <15% for 15m; kubelet hard-evicts pods at <10% nodefs.available). Context: cluster=, env=, service=. Persistent low free space can cause pod write failures and kubelet pressure."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/node-exporter.yaml"
+
+  # ============================================================
+  # NodeFilesystemAlmostOutOfSpace: negative — 30% free
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{instance="n1:9100",mountpoint="/",fstype="xfs"}'
+        values: '30x30'
+      - series: 'node_filesystem_size_bytes{instance="n1:9100",mountpoint="/",fstype="xfs"}'
+        values: '100x30'
+      - series: 'node_filesystem_readonly{instance="n1:9100",mountpoint="/",fstype="xfs"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: NodeFilesystemAlmostOutOfSpace
+        exp_alerts: []
