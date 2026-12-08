@@ -332,8 +332,22 @@ groups:
             incoming concurrency to identify why the node cannot keep up."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/elasticsearch.yaml"
 
+      # The failure counter lives in Elasticsearch, but each exporter pod writes it
+      # under its own pod/instance labels. When the exporter pod is replaced, every
+      # index gets a new series, and VictoriaMetrics' increase() counts a new series'
+      # lifetime total as fresh failures. So the increase is computed per index with
+      # the exporter labels removed (max by cluster, index). The labels of the newest
+      # exporter series are then put back (group_right), so the alert keeps instance,
+      # namespace, pod and the rest for the runbook's $instance queries and routing.
       - alert: ElasticsearchIndexingFailures
-        expr: increase(elasticsearch_index_stats_indexing_index_failed_total[10m]) >= 5
+        expr: |
+          (
+            increase((max by (rtf_cluster_id, cluster, index) (elasticsearch_index_stats_indexing_index_failed_total))[10m:1m]) >= 5
+          )
+          * on (rtf_cluster_id, cluster, index) group_right()
+          (
+            0 * topk by (rtf_cluster_id, cluster, index) (1, timestamp(elasticsearch_index_stats_indexing_index_failed_total)) + 1
+          )
         for: 5m
         labels:
           sourceType: metric
@@ -344,7 +358,7 @@ groups:
           signal: symptom
           category: data
           runbook: runbooks/databases/elasticsearch.yaml
-          query: increase(elasticsearch_index_stats_indexing_index_failed_total[10m]) >= 5
+          query: (increase((max by (rtf_cluster_id, cluster, index) (elasticsearch_index_stats_indexing_index_failed_total))[10m:1m]) >= 5) * on (rtf_cluster_id, cluster, index) group_right() (0 * topk by (rtf_cluster_id, cluster, index) (1, timestamp(elasticsearch_index_stats_indexing_index_failed_total)) + 1)
         annotations:
           summary: "Elasticsearch is recording indexing failures"
           description: "Index {{ $labels.index }} in cluster {{ $labels.cluster }}, reported by {{ $labels.instance }},
