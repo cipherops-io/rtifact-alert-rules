@@ -268,90 +268,102 @@ tests:
               runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkapreferredleaderimbalance"
 
   # ============================================================
-  # KafkaConsumerGroupLagHigh: lag > 10000
+  # KafkaConsumerGroupLagHigh / LagCritical / TotalLagHigh:
+  # lag above the threshold AND not lower than 10m ago, for 15m.
+  # billing/invoices: stuck at 20000            -> LagHigh, TotalLagHigh
+  # stuck60k/orders:  stuck at 60000            -> LagHigh, LagCritical, TotalLagHigh
+  # analytics:        two topics at 6000 each   -> TotalLagHigh only (12000 in total)
+  # consent/batch:    jumps 0 -> 90000, then drains 1500/min (still above
+  #                   50000 until ~27m): a draining backlog, so nothing fires.
+  #                   The old rules (lag above the threshold only) fired here.
+  # Nothing fires before 15m of "for"; the old TotalLagHigh (for: 5m) and
+  # LagHigh (for: 10m) were already firing at 14m.
   # ============================================================
   - interval: 1m
     input_series:
       - series: 'kafka_consumergroup_lag{consumergroup="billing",topic="invoices",partition="0"}'
-        values: '15000 15000 15000 15000 15000 15000'
+        values: '20000+0x40'
+      - series: 'kafka_consumergroup_lag{consumergroup="stuck60k",topic="orders",partition="0"}'
+        values: '60000+0x40'
+      - series: 'kafka_consumergroup_lag{consumergroup="analytics",topic="clicks",partition="0"}'
+        values: '6000+0x40'
+      - series: 'kafka_consumergroup_lag{consumergroup="analytics",topic="views",partition="0"}'
+        values: '6000+0x40'
+      - series: 'kafka_consumergroup_lag{consumergroup="consent",topic="batch",partition="0"}'
+        values: '0 90000-1500x39'
+    promql_expr_test:
+      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname=~"KafkaConsumerGroupLagHigh|KafkaConsumerGroupLagCritical|KafkaConsumerGroupTotalLagHigh",alertstate="firing"})
+        eval_time: 14m
+        exp_samples: []
+      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname=~"KafkaConsumerGroupLagHigh|KafkaConsumerGroupLagCritical|KafkaConsumerGroupTotalLagHigh",alertstate="firing"})
+        eval_time: 20m
+        exp_samples: &lag_firing
+          - labels: '{alertname="KafkaConsumerGroupLagHigh",consumergroup="billing",topic="invoices"}'
+            value: 1
+          - labels: '{alertname="KafkaConsumerGroupLagHigh",consumergroup="stuck60k",topic="orders"}'
+            value: 1
+          - labels: '{alertname="KafkaConsumerGroupLagCritical",consumergroup="stuck60k",topic="orders"}'
+            value: 1
+          - labels: '{alertname="KafkaConsumerGroupTotalLagHigh",consumergroup="billing"}'
+            value: 1
+          - labels: '{alertname="KafkaConsumerGroupTotalLagHigh",consumergroup="stuck60k"}'
+            value: 1
+          - labels: '{alertname="KafkaConsumerGroupTotalLagHigh",consumergroup="analytics"}'
+            value: 1
+      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname=~"KafkaConsumerGroupLagHigh|KafkaConsumerGroupLagCritical|KafkaConsumerGroupTotalLagHigh",alertstate="firing"})
+        eval_time: 39m
+        exp_samples: *lag_firing
     alert_rule_test:
-      - eval_time: 5m
+      # The alert value (shown in the description) is the lag, not the 10m change.
+      - eval_time: 20m
         alertname: KafkaConsumerGroupLagHigh
         exp_alerts:
           - exp_labels:
-              severity: warning
-              priority: P2
-              notify_every: "30m"
-              tech_stack: kafka
-              signal: cause
-              category: messaging
-              runbook: runbooks/messaging/kafka.yaml
+              category: "messaging"
               consumergroup: "billing"
+              notify_every: "30m"
+              priority: "P2"
+              query: "sum by (consumergroup, topic) (kafka_consumergroup_lag) > 10000 and sum by (consumergroup, topic) (delta(kafka_consumergroup_lag[10m])) >= 0"
+              runbook: "runbooks/messaging/kafka.yaml"
+              severity: "warning"
+              signal: "cause"
+              sourceType: "metric"
+              tech_stack: "kafka"
               topic: "invoices"
-              partition: "0"
             exp_annotations:
               summary: "Kafka consumer group lag is high"
-              description: "Consumer group billing on topic invoices partition 0 has lag of 15000 messages."
+              description: "Consumer group billing has 20000 messages of lag on topic invoices, and the lag has not gone down over the last 10 minutes; this has held for 15 minutes. A backlog that is draining does not trigger this alert. Consumers are not keeping up with producers, so downstream processing may be delayed and systems depending on this consumer may see stale data. Check consumer pod health, restarts, logs, processing latency, rebalance activity, per-partition lag, downstream dependency latency, and recent deployments."
               runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouplaghigh"
-
-  # ============================================================
-  # KafkaConsumerGroupLagCritical: lag > 100000
-  # ============================================================
-  - interval: 1m
-    input_series:
-      - series: 'kafka_consumergroup_lag{consumergroup="billing",topic="invoices",partition="0"}'
-        values: '150000 150000 150000 150000 150000 150000'
-    alert_rule_test:
-      - eval_time: 5m
-        alertname: KafkaConsumerGroupLagCritical
-        exp_alerts:
           - exp_labels:
-              severity: critical
-              priority: P1
-              notify_every: "15m"
-              tech_stack: kafka
-              signal: symptom
-              category: messaging
-              runbook: runbooks/messaging/kafka.yaml
-              consumergroup: "billing"
-              topic: "invoices"
-              partition: "0"
-            exp_annotations:
-              summary: "Kafka consumer group lag is critically high"
-              description: "Consumer group billing on topic invoices partition 0 has critical lag of 150000 messages."
-              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouplaghigh"
-
-  # ============================================================
-  # KafkaConsumerGroupTotalLagHigh: lag_sum > 50000
-  # ============================================================
-  - interval: 1m
-    input_series:
-      - series: 'kafka_consumergroup_lag_sum{consumergroup="analytics"}'
-        values: '60000 60000 60000 60000 60000 60000 60000 60000 60000 60000 60000'
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: KafkaConsumerGroupTotalLagHigh
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              priority: P2
+              category: "messaging"
+              consumergroup: "stuck60k"
               notify_every: "30m"
-              tech_stack: kafka
-              signal: cause
-              category: messaging
-              runbook: runbooks/messaging/kafka.yaml
-              consumergroup: "analytics"
+              priority: "P2"
+              query: "sum by (consumergroup, topic) (kafka_consumergroup_lag) > 10000 and sum by (consumergroup, topic) (delta(kafka_consumergroup_lag[10m])) >= 0"
+              runbook: "runbooks/messaging/kafka.yaml"
+              severity: "warning"
+              signal: "cause"
+              sourceType: "metric"
+              tech_stack: "kafka"
+              topic: "orders"
             exp_annotations:
-              summary: "Kafka consumer group total lag is high"
-              description: "Consumer group analytics has total lag of 60000 messages across its topics."
-              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouptotallaghigh"
+              summary: "Kafka consumer group lag is high"
+              description: "Consumer group stuck60k has 60000 messages of lag on topic orders, and the lag has not gone down over the last 10 minutes; this has held for 15 minutes. A backlog that is draining does not trigger this alert. Consumers are not keeping up with producers, so downstream processing may be delayed and systems depending on this consumer may see stale data. Check consumer pod health, restarts, logs, processing latency, rebalance activity, per-partition lag, downstream dependency latency, and recent deployments."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/messaging/kafka.yaml#kafkaconsumergrouplaghigh"
 
   # ============================================================
-  # KafkaConsumerGroupLagIncreasingFast: delta(lag[15m]) > 10000 (for: 15m)
+  # KafkaConsumerGroupLagIncreasingFast: delta(lag[15m]) > 10000 AND
+  # delta(lag[10m]) >= 0 (for: 15m)
   # "growing": +1000/min, so the condition holds from about 11m and the
   # alert fires 15m later.
   # "draining": high lag that only falls. increase() read every fall as a
   # counter reset and fired; delta() is negative, so it must stay silent.
+  # "burst": jumps 0 -> 90000, then drains 1500/min (the compro consent_batch
+  # shape). Must never fire. In VictoriaMetrics the delta()-only rule fired on
+  # the real burst for about a minute (the jump stays in the 15m window for the
+  # whole 15m of "for"), which the 10m check prevents. promtool's delta()
+  # extrapolates differently and does not reproduce that minute, so here this
+  # case is a regression guard rather than proof of the 10m check.
   # ============================================================
   - interval: 1m
     input_series:
@@ -359,7 +371,15 @@ tests:
         values: '0+1000x40'
       - series: 'kafka_consumergroup_lag{consumergroup="batch",topic="consent",partition="0"}'
         values: '90000-2000x40'
+      - series: 'kafka_consumergroup_lag{consumergroup="burst",topic="consent",partition="0"}'
+        values: '0 90000-1500x39'
     promql_expr_test:
+      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
+        eval_time: 16m
+        exp_samples: []
+      - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
+        eval_time: 17m
+        exp_samples: []
       - expr: sum by (alertname, consumergroup, topic) (ALERTS{alertname="KafkaConsumerGroupLagIncreasingFast",alertstate="firing"})
         eval_time: 20m
         exp_samples: []
