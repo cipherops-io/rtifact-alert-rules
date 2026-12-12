@@ -82,6 +82,9 @@ groups:
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
 
       - alert: KubePodCPUThrottlingHigh
+        # Long-running workloads only. Job/CronJob pods are excluded: every run is a new pod name, so a batch run that
+        # is throttled for a few minutes would open a brand-new alert per run (e.g. tcpl-reporting-api-exports-*) instead
+        # of one recurring problem. Batch failures and slowness belong to the Job rules, not to a per-pod CPU alert.
         expr: |
           (
             (
@@ -105,6 +108,8 @@ groups:
             )
             > 0.10
           )
+          unless on (rtf_cluster_id, rtf_env, namespace, pod)
+          kube_pod_owner{owner_kind="Job"}
         for: 10m
         labels:
           sourceType: metric
@@ -138,6 +143,8 @@ groups:
               )
               > 0.10
             )
+            unless on (rtf_cluster_id, rtf_env, namespace, pod)
+            kube_pod_owner{owner_kind="Job"}
         annotations:
           summary: "pod CPU throttling high: {{ $labels.namespace }}/{{ $labels.pod }} container={{ $labels.container }}"
           description: "Container {{ $labels.container }} in pod {{ $labels.namespace }}/{{ $labels.pod }} has sustained CPU

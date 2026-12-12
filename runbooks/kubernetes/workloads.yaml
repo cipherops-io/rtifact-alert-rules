@@ -1613,6 +1613,17 @@ common_alerts:
             Job retried to its limit and gave up; the per-attempt cause is in steps 2/4.
           succeeded == spec_completions => the Job actually completed — likely a stale/
             flapping alert; say so with the live counts rather than inventing a failure.
+          cond_failed==1 => Kubernetes marked the Job Failed (kube_job_failed condition=true).
+          failed_backoff==1 => BackoffLimitExceeded (retried to its limit; with a backoff
+            limit of 0 it failed on the first attempt). failed_deadline==1 => DeadlineExceeded
+            (ran past activeDeadlineSeconds — too slow or wedged).
+          sibling_failed / sibling_total = failed / all retained runs of the SAME CronJob
+            (bounded by the CronJob's history limits, so a lower bound, not full history):
+            sibling_failed>=2 => repeated failures — a systemic cause (bad data, config or a
+            dependency), not a one-off; say so. sibling_failed==1 => this run only. n/a =>
+            the Job is not owned by a CronJob.
+          job_start_time is the Job's start (epoch seconds): the Job may have run hours before
+            this alert fired, so use it to place the run in time for steps 3/4.
           Do NOT recommend a fix from this step — it only confirms; step 2 classifies why.
         tool_calls:
           - tool_id: "tool.query_metrics"
@@ -1644,30 +1655,53 @@ common_alerts:
                 - name: spec_backoff_limit
                   query: 'max(kube_job_spec_backoff_limit{namespace="$namespace",job_name="$job"})'
                 - name: cond_failed
-                  query: 'max(kube_job_status_condition{namespace="$namespace",job_name="$job",condition="Failed",status="true"})'
+                  query: 'max(kube_job_failed{namespace="$namespace",job_name="$job",condition="true"})'
+                - name: failed_backoff
+                  query: 'max(kube_job_status_failed{namespace="$namespace",job_name="$job",reason="BackoffLimitExceeded"})'
+                - name: failed_deadline
+                  query: 'max(kube_job_status_failed{namespace="$namespace",job_name="$job",reason="DeadlineExceeded"})'
+                - name: job_start_time
+                  query: 'max(kube_job_status_start_time{namespace="$namespace",job_name="$job"})'
+                - name: sibling_failed
+                  query: 'count(count by (job_name) ((kube_job_owner{namespace="$namespace",owner_kind="CronJob"} and on (namespace, owner_name) kube_job_owner{namespace="$namespace",job_name="$job"}) and on (namespace, job_name) (max by (namespace, job_name) (kube_job_status_failed{namespace="$namespace"}) > 0)))'
+                - name: sibling_total
+                  query: 'count(count by (job_name) (kube_job_owner{namespace="$namespace",owner_kind="CronJob"} and on (namespace, owner_name) kube_job_owner{namespace="$namespace",job_name="$job"}))'
       - step: 2
         title: "Classify the failure via the Job's pod(s)"
         description: >-
           The Job's pods are named <job_name>-<hash>; classify their termination to name the
           cause. Interpret:
-          last_term_oom>0 OR last_exit==137 => OOMKilled — the task exceeded its memory limit
-            (size memory in the Job template, KubePodOOMKilled).
+          term_oom>0 OR last_term_oom>0 OR last_exit==137 => OOMKilled — the task exceeded its
+            memory limit (size memory in the Job template, KubePodOOMKilled).
           waiting_image>0 => ImagePullBackOff/ErrImagePull — bad image tag / registry auth.
           waiting_config>0 => CreateContainerConfigError — missing/renamed Secret/ConfigMap/env.
+          term_error>0 => the container exited non-zero (reason Error): generic app error /
+            failed dependency / bad data — the exit code is NOT in metrics for a finished
+            pod, read it from the pod's terminated state (step 3) and the logs (step 4).
           last_exit==1 => generic app error / failed dependency / bad data — logs (step 4) decisive.
           last_exit==2 => CLI usage / bad argument. last_exit==127 => command not found /
             bad entrypoint. last_exit==126 => not executable (permission/exec-bit).
-          HONEST GAP: Kubernetes garbage-collects Job pods after they finish (ttlSecondsAfter
-            Finished / failed-pod cleanup), so these pod-level metrics are FREQUENTLY n/a even
-            though the Job's failed counter (step 1) persists. If they are all n/a, say the
-            failed pods have been cleaned up and rely on the Job status (step 1) plus the LOGS
-            (step 4) — which Loki retains by pod/job label past pod deletion. Do NOT invent an
-            exit code that isn't there.
+          WHICH METRICS APPLY: term_* (kube_pod_container_status_terminated_reason) is the
+            CURRENT terminated state — this is what a finished Job pod has when it failed on
+            its first attempt (restartPolicy Never, backoff limit 0). The last_* metrics are
+            filled only AFTER a container restart, so last_term_oom, last_exit and restarts_30m
+            are n/a or 0 for such a Job even though the pod exists. Do not read n/a last_* as
+            "pods were cleaned up": check pod_failed first (1 => the failed pod still exists,
+            keep investigating it in steps 3/4). Only when no pod_* series exist at all (the pod
+            was deleted, e.g. ttlSecondsAfterFinished expired) say the pod has been cleaned up
+            and rely on the Job status (step 1) plus the logs (step 4). Do NOT invent an exit
+            code that isn't there.
         tool_calls:
           - tool_id: "tool.query_metrics"
-            description: "Job-pod last terminated reason (OOM/Error), exit code, image/config waiting reasons, and restarts — may be n/a if pods were garbage-collected."
+            description: "Job-pod current terminated reason (OOM/Error), whether the failed pod still exists, last-terminated reason/exit code (only after a restart), image/config waiting reasons, and restarts."
             params:
               queries:
+                - name: pod_failed
+                  query: 'max(kube_pod_status_phase{namespace="$namespace",pod=~"$job-.*",phase="Failed"})'
+                - name: term_oom
+                  query: 'max(kube_pod_container_status_terminated_reason{namespace="$namespace",pod=~"$job-.*",reason="OOMKilled"})'
+                - name: term_error
+                  query: 'max(kube_pod_container_status_terminated_reason{namespace="$namespace",pod=~"$job-.*",reason="Error"})'
                 - name: last_term_oom
                   query: 'max(kube_pod_container_status_last_terminated_reason{namespace="$namespace",pod=~"$job-.*",reason="OOMKilled"})'
                 - name: last_term_error
@@ -1685,7 +1719,7 @@ common_alerts:
                   panel_id: "kube-restarts-30m"
       - step: 3
         title: "Capture Job conditions and pod events"
-        description: "Confirm the metric pack against the Job/pod events — the Job's Failed condition reason (BackoffLimitExceeded, DeadlineExceeded/ActiveDeadlineSeconds), and, if any pod still exists, 'Failed to pull image', CreateContainerConfigError naming the missing object, FailedScheduling, and the last-state termination block (reason, exit code)."
+        description: "Confirm the metric pack against the Job/pod events — the Job's Failed condition reason (BackoffLimitExceeded, DeadlineExceeded/ActiveDeadlineSeconds), and, if any pod still exists (pod_failed==1 in step 2; its label is job-name=$job and its name starts with $job-), 'Failed to pull image', CreateContainerConfigError naming the missing object, FailedScheduling, and the terminated-state block (reason, exit code — the exit code of a finished pod is only available here, not in metrics). If these tools return nothing although pod_failed==1, say the lookup came back empty rather than that the pod is gone."
         tool_calls:
           - tool_id: "tool.capture_diagnostics"
             description: "Job status/conditions (BackoffLimitExceeded/DeadlineExceeded) and any surviving pod events (pull/config/scheduling) + last terminated reason/exit code."
@@ -1694,11 +1728,17 @@ common_alerts:
       - step: 4
         title: "Read the Job's failure logs"
         description: >-
-          Logs are the primary artifact for a failed Job because the pods are usually gone —
-          Loki retains them by pod/job label past pod deletion. Read for the exact fatal line:
+          Logs are the primary artifact for a failed Job — the log store keeps them by pod/job
+          label past pod deletion. Read for the exact fatal line:
           application error / unhandled exception / stack trace, bad input/data, a failed
           dependency (connection refused / timeout / DNS / unauthorized / forbidden), or a
           missing config/secret/env. Name the concrete failure, not "job failed".
+          TIMING CAVEAT: the lines were written when the Job RAN (job_start_time in step 1),
+            which can be many hours before this alert fired (e.g. the first alert after a rule
+            deploy, or a Job that finished long before the 15m wait). If the read returns no
+            lines, do NOT conclude the Job logged nothing — say the queried time window may not
+            cover the run, give the run time from job_start_time, and point to reading the pod
+            directly (kubectl logs -n $namespace -l job-name=$job --all-containers=true).
         tool_calls:
           - tool_id: "tool.read_logs"
             description: "Job pod logs (by job/pod label) filtered for error/exception/fatal/traceback and config/secret/dependency signatures."
@@ -1718,7 +1758,7 @@ common_alerts:
       forge does not auto-re-run Jobs; fix the root cause first, then re-run.
     follow_up:
       - "Name the concrete failure from the logs (the exception, missing config/secret, failed dependency, bad input, or OOM size) — not a generic 'job failed'."
-      - "If this Job is driven by a CronJob, confirm whether prior runs failed the same way (systemic) or this is a one-off (bad input / transient dependency) before re-running."
+      - "If this Job is driven by a CronJob, use sibling_failed / sibling_total (step 1) to say whether prior runs failed too (systemic) or this is a one-off (bad input / transient dependency), and compare the failure line in the logs across runs, before re-running."
 
   - name: "KubeCronJobSuspended"
     patterns:
