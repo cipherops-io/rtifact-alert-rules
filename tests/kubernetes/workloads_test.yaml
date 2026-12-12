@@ -680,3 +680,89 @@ tests:
       - eval_time: 10m
         alertname: KubeStatefulSetQuorumLost
         exp_alerts: []
+
+  # ============================================================
+  # KubePodCPUThrottlingHigh: positive — long-running pod (owned by a ReplicaSet) throttled 60% on a 0.1-core limit
+  # (sandbox-egress-proxy pattern). The Job exclusion must not hide it.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'container_cpu_cfs_periods_total{namespace="agent-sandbox",pod="proxy-7c9d8b6f5-abcde",container="app"}'
+        values: '0+600x40'
+      - series: 'container_cpu_cfs_throttled_periods_total{namespace="agent-sandbox",pod="proxy-7c9d8b6f5-abcde",container="app"}'
+        values: '0+360x40'
+      - series: 'container_cpu_usage_seconds_total{namespace="agent-sandbox",pod="proxy-7c9d8b6f5-abcde",container="app"}'
+        values: '0+3x40'
+      - series: 'kube_pod_container_resource_limits{namespace="agent-sandbox",pod="proxy-7c9d8b6f5-abcde",container="app",resource="cpu"}'
+        values: '0.1x40'
+      - series: 'kube_pod_owner{namespace="agent-sandbox",pod="proxy-7c9d8b6f5-abcde",owner_kind="ReplicaSet",owner_name="proxy-7c9d8b6f5"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: KubePodCPUThrottlingHigh
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: KubePodCPUThrottlingHigh
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              notify_every: "1h"
+              tech_stack: kubernetes
+              signal: cause
+              category: workload
+              runbook: runbooks/kubernetes/workloads.yaml
+              query: |
+                (
+                  (
+                    sum by (rtf_cluster_id, rtf_env, namespace, pod, container) (
+                      rate(container_cpu_cfs_throttled_periods_total{container!="",container!="POD",pod!=""}[5m])
+                    )
+                    /
+                    sum by (rtf_cluster_id, rtf_env, namespace, pod, container) (
+                      rate(container_cpu_cfs_periods_total{container!="",container!="POD",pod!=""}[5m])
+                    )
+                  ) * 100 > 25
+                )
+                and on (rtf_cluster_id, rtf_env, namespace, pod, container)
+                (
+                  sum by (rtf_cluster_id, rtf_env, namespace, pod, container) (
+                    rate(container_cpu_usage_seconds_total{container!="",container!="POD",pod!=""}[5m])
+                  )
+                  /
+                  sum by (rtf_cluster_id, rtf_env, namespace, pod, container) (
+                    kube_pod_container_resource_limits{resource="cpu"}
+                  )
+                  > 0.10
+                )
+                unless on (rtf_cluster_id, rtf_env, namespace, pod)
+                kube_pod_owner{owner_kind="Job"}
+              namespace: "agent-sandbox"
+              pod: "proxy-7c9d8b6f5-abcde"
+              container: "app"
+            exp_annotations:
+              summary: "pod CPU throttling high: agent-sandbox/proxy-7c9d8b6f5-abcde container=app"
+              description: "Container app in pod agent-sandbox/proxy-7c9d8b6f5-abcde has sustained CPU throttling above 25% for >10m (value=60.00%). Context: cluster=, env=, service=proxy. Only evaluated for containers using more than 10% of their own CPU limit, so near-idle containers are ignored. Review CPU limits, compare usage vs limits, check node CPU saturation, validate HPA behavior, and consider removing CPU limits for latency-sensitive workloads."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
+
+  # ============================================================
+  # KubePodCPUThrottlingHigh: negative — identical throttling, but the pod belongs to a Job
+  # (tcpl-reporting-api-exports-* pattern: one new pod name per run, so one new alert per run)
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'container_cpu_cfs_periods_total{namespace="cmtnapps",pod="exports-29950260-9r887",container="app"}'
+        values: '0+600x40'
+      - series: 'container_cpu_cfs_throttled_periods_total{namespace="cmtnapps",pod="exports-29950260-9r887",container="app"}'
+        values: '0+360x40'
+      - series: 'container_cpu_usage_seconds_total{namespace="cmtnapps",pod="exports-29950260-9r887",container="app"}'
+        values: '0+3x40'
+      - series: 'kube_pod_container_resource_limits{namespace="cmtnapps",pod="exports-29950260-9r887",container="app",resource="cpu"}'
+        values: '0.1x40'
+      - series: 'kube_pod_owner{namespace="cmtnapps",pod="exports-29950260-9r887",owner_kind="Job",owner_name="exports-29950260"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: KubePodCPUThrottlingHigh
+        exp_alerts: []
