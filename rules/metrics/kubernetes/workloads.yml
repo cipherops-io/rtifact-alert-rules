@@ -211,7 +211,15 @@ groups:
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
 
       - alert: KubePodNotReady
-        expr: kube_pod_status_ready{condition="true"} == 0 unless on(namespace, pod) kube_pod_status_phase{phase="Succeeded"} == 1
+        # Only pods that can still serve traffic (Pending/Running). Failed and Succeeded pods stay Ready=false for as
+        # long as the pod object exists, so a finished or failed batch pod would alert forever. Job-owned pods are
+        # excluded here and covered by KubeJobFailed (failed Jobs) and KubePodPendingTooLong (stuck Pending).
+        expr: |
+          kube_pod_status_ready{condition="true"} == 0
+          and on (rtf_cluster_id, rtf_env, namespace, pod)
+          kube_pod_status_phase{phase=~"Pending|Running"} == 1
+          unless on (rtf_cluster_id, rtf_env, namespace, pod)
+          kube_pod_owner{owner_kind="Job"}
         for: 15m
         labels:
           sourceType: metric
@@ -222,7 +230,12 @@ groups:
           signal: symptom
           category: workload
           runbook: runbooks/kubernetes/workloads.yaml
-          query: kube_pod_status_ready{condition="true"} == 0 unless on(namespace, pod) kube_pod_status_phase{phase="Succeeded"} == 1
+          query: |
+            kube_pod_status_ready{condition="true"} == 0
+            and on (rtf_cluster_id, rtf_env, namespace, pod)
+            kube_pod_status_phase{phase=~"Pending|Running"} == 1
+            unless on (rtf_cluster_id, rtf_env, namespace, pod)
+            kube_pod_owner{owner_kind="Job"}
         annotations:
           summary: "pod not ready: {{ $labels.namespace }}/{{ $labels.pod }} for >15m"
           description: "Pod {{ $labels.namespace }}/{{ $labels.pod }} has remained NotReady for >15m. Context: cluster={{ $labels.rtf_cluster_id
@@ -376,7 +389,17 @@ groups:
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
 
       - alert: KubeJobFailed
-        expr: kube_job_status_failed > 0 and kube_job_status_succeeded == 0
+        # kube_job_status_failed carries a `reason` label (e.g. BackoffLimitExceeded) once the Job is terminally failed,
+        # but kube_job_status_succeeded does not, so a plain `and` matched only while the Job was still retrying and
+        # stopped matching exactly when it gave up. Aggregate away `reason` (one alert per Job, stable across the
+        # retrying -> failed transition), join on the Job identity, and only look at Jobs started in the last 2 days so
+        # old failed Jobs that nobody cleaned up do not alert forever.
+        expr: |
+          max by (rtf_cluster_id, rtf_env, namespace, job_name) (kube_job_status_failed) > 0
+          and on (rtf_cluster_id, rtf_env, namespace, job_name)
+          kube_job_status_succeeded == 0
+          and on (rtf_cluster_id, rtf_env, namespace, job_name)
+          (time() - kube_job_status_start_time) < 172800
         for: 15m
         labels:
           sourceType: metric
@@ -387,7 +410,12 @@ groups:
           signal: symptom
           category: batch
           runbook: runbooks/kubernetes/workloads.yaml
-          query: kube_job_status_failed > 0 and kube_job_status_succeeded == 0
+          query: |
+            max by (rtf_cluster_id, rtf_env, namespace, job_name) (kube_job_status_failed) > 0
+            and on (rtf_cluster_id, rtf_env, namespace, job_name)
+            kube_job_status_succeeded == 0
+            and on (rtf_cluster_id, rtf_env, namespace, job_name)
+            (time() - kube_job_status_start_time) < 172800
         annotations:
           summary: "job failed: {{ $labels.namespace }}/{{ $labels.job_name }}"
           description: "Job {{ $labels.namespace }}/{{ $labels.job_name }} has failed {{ $value }} time(s) without succeeding for

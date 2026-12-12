@@ -177,12 +177,16 @@ tests:
         exp_alerts: []
 
   # ============================================================
-  # KubePodNotReady: positive — pod not ready for > 15m
+  # KubePodNotReady: positive — Running pod not ready for > 15m
   # ============================================================
   - interval: 1m
     input_series:
       - series: 'kube_pod_status_ready{namespace="prod",pod="api-7c",condition="true"}'
         values: '0x20'    # 20 samples of 0
+      - series: 'kube_pod_status_phase{namespace="prod",pod="api-7c",phase="Running"}'
+        values: '1x20'
+      - series: 'kube_pod_owner{namespace="prod",pod="api-7c",owner_kind="ReplicaSet",owner_name="api-rs"}'
+        values: '1x20'
     alert_rule_test:
       - eval_time: 16m
         alertname: KubePodNotReady
@@ -191,19 +195,187 @@ tests:
               sourceType: metric
               severity: warning
               priority: P2
-              notify_every: "2h"
+              notify_every: "1h"
               tech_stack: kubernetes
               signal: symptom
               category: workload
               runbook: runbooks/kubernetes/workloads.yaml
-              query: 'kube_pod_status_ready{condition="true"} == 0'
+              query: |
+                kube_pod_status_ready{condition="true"} == 0
+                and on (rtf_cluster_id, rtf_env, namespace, pod)
+                kube_pod_status_phase{phase=~"Pending|Running"} == 1
+                unless on (rtf_cluster_id, rtf_env, namespace, pod)
+                kube_pod_owner{owner_kind="Job"}
               namespace: "prod"
               pod: "api-7c"
               condition: "true"
             exp_annotations:
               summary: "pod not ready: prod/api-7c for >15m"
-              description: "Pod prod/api-7c has remained NotReady for >15m. Context: cluster=, env=, service=. Traffic to this workload may be reduced or unavailable."
+              description: "Pod prod/api-7c has remained NotReady for >15m. Context: cluster=, env=, service=api-7c. Traffic to this workload may be reduced or unavailable."
               runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
+
+  # ============================================================
+  # KubePodNotReady: negative — Failed pods stay Ready=false for as long as the pod object exists
+  # (e.g. a failed CronJob pod that nobody cleaned up); must not alert, KubeJobFailed covers it
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="prod",pod="etl-1-abcde",condition="true"}'
+        values: '0x30'
+      - series: 'kube_pod_status_phase{namespace="prod",pod="etl-1-abcde",phase="Failed"}'
+        values: '1x30'
+      - series: 'kube_pod_owner{namespace="prod",pod="etl-1-abcde",owner_kind="Job",owner_name="etl-1"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: KubePodNotReady
+        exp_alerts: []
+
+  # ============================================================
+  # KubePodNotReady: negative — Succeeded (completed) pods are not ready either
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="prod",pod="etl-2-abcde",condition="true"}'
+        values: '0x30'
+      - series: 'kube_pod_status_phase{namespace="prod",pod="etl-2-abcde",phase="Succeeded"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: KubePodNotReady
+        exp_alerts: []
+
+  # ============================================================
+  # KubePodNotReady: negative — Job-owned pod that is Running but not ready (batch pod mid-run or
+  # with a lingering sidecar); batch health is KubeJobFailed's job
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_ready{namespace="prod",pod="etl-3-abcde",condition="true"}'
+        values: '0x30'
+      - series: 'kube_pod_status_phase{namespace="prod",pod="etl-3-abcde",phase="Running"}'
+        values: '1x30'
+      - series: 'kube_pod_owner{namespace="prod",pod="etl-3-abcde",owner_kind="Job",owner_name="etl-3"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: KubePodNotReady
+        exp_alerts: []
+
+  # ============================================================
+  # KubeJobFailed: positive — Job terminally failed (reason label only on kube_job_status_failed),
+  # reason-less series is the zero placeholder
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_job_status_failed{namespace="prod",job_name="etl-1"}'
+        values: '0x20'
+      - series: 'kube_job_status_failed{namespace="prod",job_name="etl-1",reason="BackoffLimitExceeded"}'
+        values: '3x20'
+      - series: 'kube_job_status_succeeded{namespace="prod",job_name="etl-1"}'
+        values: '0x20'
+      - series: 'kube_job_status_start_time{namespace="prod",job_name="etl-1"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: KubeJobFailed
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              notify_every: "4h"
+              tech_stack: kubernetes
+              signal: symptom
+              category: batch
+              runbook: runbooks/kubernetes/workloads.yaml
+              query: |
+                max by (rtf_cluster_id, rtf_env, namespace, job_name) (kube_job_status_failed) > 0
+                and on (rtf_cluster_id, rtf_env, namespace, job_name)
+                kube_job_status_succeeded == 0
+                and on (rtf_cluster_id, rtf_env, namespace, job_name)
+                (time() - kube_job_status_start_time) < 172800
+              namespace: "prod"
+              job_name: "etl-1"
+            exp_annotations:
+              summary: "job failed: prod/etl-1"
+              description: "Job prod/etl-1 has failed 3 time(s) without succeeding for >15m. Context: cluster=, env=, service=etl-1. Downstream pipelines or scheduled workloads may be blocked."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
+
+  # ============================================================
+  # KubeJobFailed: positive — Job goes from retrying (no reason label) to terminally failed
+  # (reason label appears). Must stay ONE alert whose 15m timer is not reset by the label change.
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_job_status_failed{namespace="prod",job_name="etl-1"}'
+        values: '2x9 stale'
+      - series: 'kube_job_status_failed{namespace="prod",job_name="etl-1",reason="BackoffLimitExceeded"}'
+        values: '_x9 3x20'
+      - series: 'kube_job_status_succeeded{namespace="prod",job_name="etl-1"}'
+        values: '0x30'
+      - series: 'kube_job_status_start_time{namespace="prod",job_name="etl-1"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: KubeJobFailed
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: KubeJobFailed
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              notify_every: "4h"
+              tech_stack: kubernetes
+              signal: symptom
+              category: batch
+              runbook: runbooks/kubernetes/workloads.yaml
+              query: |
+                max by (rtf_cluster_id, rtf_env, namespace, job_name) (kube_job_status_failed) > 0
+                and on (rtf_cluster_id, rtf_env, namespace, job_name)
+                kube_job_status_succeeded == 0
+                and on (rtf_cluster_id, rtf_env, namespace, job_name)
+                (time() - kube_job_status_start_time) < 172800
+              namespace: "prod"
+              job_name: "etl-1"
+            exp_annotations:
+              summary: "job failed: prod/etl-1"
+              description: "Job prod/etl-1 has failed 3 time(s) without succeeding for >15m. Context: cluster=, env=, service=etl-1. Downstream pipelines or scheduled workloads may be blocked."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/kubernetes/workloads.yaml"
+
+  # ============================================================
+  # KubeJobFailed: negative — failed Job that started more than 2 days ago (stale, never cleaned up)
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_job_status_failed{namespace="prod",job_name="etl-old",reason="BackoffLimitExceeded"}'
+        values: '3x3000'
+      - series: 'kube_job_status_succeeded{namespace="prod",job_name="etl-old"}'
+        values: '0x3000'
+      - series: 'kube_job_status_start_time{namespace="prod",job_name="etl-old"}'
+        values: '0x3000'
+    alert_rule_test:
+      - eval_time: 50h
+        alertname: KubeJobFailed
+        exp_alerts: []
+
+  # ============================================================
+  # KubeJobFailed: negative — a failed attempt but the Job has since succeeded
+  # ============================================================
+  - interval: 1m
+    input_series:
+      - series: 'kube_job_status_failed{namespace="prod",job_name="etl-4"}'
+        values: '1x30'
+      - series: 'kube_job_status_succeeded{namespace="prod",job_name="etl-4"}'
+        values: '1x30'
+      - series: 'kube_job_status_start_time{namespace="prod",job_name="etl-4"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: KubeJobFailed
+        exp_alerts: []
 
   # ============================================================
   # KubePVCFillingUp: positive — < 15% free for > 15m
