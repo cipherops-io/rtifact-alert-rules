@@ -1613,3 +1613,203 @@ common_alerts:
     follow_up:
       - "Track the age falling after the blocker is removed; it drops only when vacuum completes on the oldest table, which can take hours on large tables."
       - "Add an alert on long-lived idle-in-transaction sessions and on inactive replication slots — they are the usual root cause of wraparound pressure."
+
+  - name: "CNPGClusterLowCacheHitRatio"
+    patterns:
+      [
+        "CNPGClusterLowCacheHitRatio",
+        "low cache hit ratio",
+        "buffer cache hit ratio",
+        "cache hit ratio",
+        "shared_buffers",
+        "blks_hit",
+      ]
+    priority: P3
+    diagnostic_steps:
+      - step: 1
+        title: "Confirm the hit ratio on the alerting pod and name the database(s) causing the misses"
+        description: >-
+          The alert fires when blks_hit / (blks_hit + blks_read) < 0.90 for 15 minutes on $pod,
+          summed over EVERY database in the instance — so the pod-level number hides which
+          database is responsible. The RCA must name it. Interpret: hit_ratio_pod is the alert's
+          own signal; read its shape over the window — dropping during working hours and back to
+          ~100% at night means a daytime workload whose working set does not fit; flat-low all day
+          means a working set far larger than the cache (or constant full scans). miss_share_pct_by_db
+          says what share of ALL cache misses on the pod each database causes — the top row is the
+          database to name (quote datname and its share). hit_ratio_by_db gives the hit ratio of
+          those same top-miss databases (a database at 20% while others sit near 100% is the
+          culprit). db_size_bytes_by_db gives each database's size — compare it with the cache
+          size from step 2: a database many times larger than shared_buffers cannot stay cached,
+          so query shape (step 3) matters more than cache size. Never write "one of the databases":
+          if these queries return series, name the datname.
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Pod-level hit ratio (the alert expression), per-database share of cache misses, per-database hit ratio for the top-miss databases, and database sizes on the alerting pod."
+            params:
+              queries:
+                - name: hit_ratio_pod
+                  unit: "%"
+                  query: '100 * sum(rate(cnpg_pg_stat_database_blks_hit{namespace="$namespace",pod="$pod"}[5m])) / (sum(rate(cnpg_pg_stat_database_blks_hit{namespace="$namespace",pod="$pod"}[5m])) + sum(rate(cnpg_pg_stat_database_blks_read{namespace="$namespace",pod="$pod"}[5m])))'
+                  panel: true
+                  panel_title: "Buffer Cache Hit Ratio %"
+                  panel_id: "cnpg-cache-hit-ratio"
+                - name: miss_share_pct_by_db
+                  unit: "%"
+                  query: 'topk(5, 100 * sum by (datname) (rate(cnpg_pg_stat_database_blks_read{namespace="$namespace",pod="$pod"}[1h])) / scalar(sum(rate(cnpg_pg_stat_database_blks_read{namespace="$namespace",pod="$pod"}[1h]))))'
+                - name: hit_ratio_by_db
+                  unit: "%"
+                  query: '(100 * sum by (datname) (rate(cnpg_pg_stat_database_blks_hit{namespace="$namespace",pod="$pod"}[1h])) / (sum by (datname) (rate(cnpg_pg_stat_database_blks_hit{namespace="$namespace",pod="$pod"}[1h])) + sum by (datname) (rate(cnpg_pg_stat_database_blks_read{namespace="$namespace",pod="$pod"}[1h])))) and on (datname) topk(5, sum by (datname) (rate(cnpg_pg_stat_database_blks_read{namespace="$namespace",pod="$pod"}[1h])))'
+                  panel: true
+                  panel_title: "Hit Ratio by Database % (top-miss databases)"
+                  panel_id: "cnpg-cache-hit-ratio-by-db"
+                - name: db_size_bytes_by_db
+                  unit: "B"
+                  query: 'topk(5, max by (datname) (cnpg_pg_database_size_bytes{namespace="$namespace",pod="$pod"}))'
+      - step: 2
+        title: "Compare the PostgreSQL cache size with the pod's memory"
+        description: >-
+          cnpg_pg_settings_setting reports shared_buffers in 8 kB pages, so the queries below
+          convert it to bytes. Interpret: shared_buffers_bytes = 134217728 (128 MiB) is the
+          PostgreSQL DEFAULT, i.e. the cluster was never tuned — say so explicitly. The usual
+          guideline is ~25% of the postgres container's memory limit; shared_buffers_pct_of_limit
+          well below that (e.g. 3% = 128 MiB on a 4 GiB pod) means the pod has memory the database
+          is not using for its own cache, and raising shared_buffers is a cheap first fix.
+          Compare with the top-miss database size from step 1: if that database fits in ~25% of
+          memory, a bigger cache can fix the ratio; if it is many times larger, the cache will
+          only help a little and the queries in step 3 are the real fix. Quote all three numbers
+          (shared_buffers, memory limit, database size) in the RCA.
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "shared_buffers and effective_cache_size in bytes, the postgres container's memory limit, and shared_buffers as a % of that limit on the alerting pod."
+            params:
+              queries:
+                - name: shared_buffers_bytes
+                  unit: "B"
+                  query: 'max(cnpg_pg_settings_setting{namespace="$namespace",pod="$pod",name="shared_buffers"}) * 8192'
+                - name: effective_cache_size_bytes
+                  unit: "B"
+                  query: 'max(cnpg_pg_settings_setting{namespace="$namespace",pod="$pod",name="effective_cache_size"}) * 8192'
+                - name: memory_limit_bytes
+                  unit: "B"
+                  query: 'max(kube_pod_container_resource_limits{namespace="$namespace",pod="$pod",container="postgres",resource="memory"})'
+                - name: shared_buffers_pct_of_limit
+                  unit: "%"
+                  query: '100 * max(cnpg_pg_settings_setting{namespace="$namespace",pod="$pod",name="shared_buffers"}) * 8192 / max(kube_pod_container_resource_limits{namespace="$namespace",pod="$pod",container="postgres",resource="memory"})'
+      - step: 3
+        title: "Check whether the top-miss databases are doing full-table scans"
+        description: >-
+          tup_returned counts rows read by sequential scans (plus index entries); tup_fetched counts
+          rows fetched through indexes. Interpret per database: rows_read_per_row_fetched_by_db in
+          the hundreds or more (e.g. ~39,000 rows read per 66 fetched) means queries scan whole
+          tables to return few rows — sequential scans, usually missing indexes — and that is what
+          pushes the working set out of the cache. Quote the ratio and rows_read_per_s_by_db for the
+          database named in step 1. A ratio near 1-10 with a low hit ratio means index-driven access
+          to a working set that is simply larger than the cache — a sizing problem, not a query one.
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Per-database rows read per second and rows read per row fetched by index, for the top-miss databases on the alerting pod."
+            params:
+              queries:
+                - name: rows_read_per_s_by_db
+                  unit: "rows/s"
+                  query: 'topk(5, sum by (datname) (rate(cnpg_pg_stat_database_tup_returned{namespace="$namespace",pod="$pod"}[1h])))'
+                  panel: true
+                  panel_title: "Rows Read per Second by Database"
+                  panel_id: "cnpg-tup-returned-by-db"
+                - name: rows_read_per_row_fetched_by_db
+                  query: '(sum by (datname) (rate(cnpg_pg_stat_database_tup_returned{namespace="$namespace",pod="$pod"}[1h])) / clamp_min(sum by (datname) (rate(cnpg_pg_stat_database_tup_fetched{namespace="$namespace",pod="$pod"}[1h])), 0.001)) and on (datname) topk(5, sum by (datname) (rate(cnpg_pg_stat_database_blks_read{namespace="$namespace",pod="$pod"}[1h])))'
+      - step: 4
+        title: "Measure the impact — tuning item or a real performance problem"
+        description: >-
+          A low hit ratio is not an incident by itself: misses that the OS page cache absorbs are
+          cheap. Interpret: postgres_cpu_cores low (well under one core) and disk_read_bytes_per_s
+          low => the OS file cache is absorbing the misses — verdict "real, but a tuning item, not an
+          incident" (low urgency). postgres_cpu_cores high and sustained (several cores all day)
+          together with a high rows-read rate from step 3 => full scans are burning CPU — verdict
+          "real performance problem" (needs attention). blk_read_time_ms_per_s high => queries are
+          waiting on storage (needs track_io_timing; 0 means it is off, not that I/O is free).
+          pg_read_bytes_per_s is what PostgreSQL asked the OS for (cache misses x 8 kB);
+          disk_read_bytes_per_s is what actually came from disk — if it is empty, say disk reads
+          are not available rather than inferring them. State the verdict and urgency plainly.
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Postgres container CPU, bytes PostgreSQL read from the OS, actual disk reads, and read I/O wait on the alerting pod."
+            params:
+              queries:
+                - name: postgres_cpu_cores
+                  unit: "cores"
+                  query: 'sum(rate(container_cpu_usage_seconds_total{namespace="$namespace",pod="$pod",container="postgres"}[5m]))'
+                  panel: true
+                  panel_title: "Postgres CPU (cores)"
+                  panel_id: "cnpg-postgres-cpu-cores"
+                - name: pg_read_bytes_per_s
+                  unit: "B/s"
+                  query: 'sum(rate(cnpg_pg_stat_database_blks_read{namespace="$namespace",pod="$pod"}[5m])) * 8192'
+                  panel: true
+                  panel_title: "PostgreSQL Reads from OS (B/s)"
+                  panel_id: "cnpg-pg-read-bytes"
+                - name: disk_read_bytes_per_s
+                  unit: "B/s"
+                  query: 'sum(rate(container_fs_reads_bytes_total{namespace="$namespace",pod="$pod",container="postgres"}[5m]))'
+                - name: blk_read_time_ms_per_s
+                  unit: "ms/s"
+                  query: 'sum(rate(cnpg_pg_stat_database_blk_read_time{namespace="$namespace",pod="$pod"}[5m]))'
+      - step: 5
+        title: "Name the statements behind the misses (live read)"
+        description: >-
+          Live read on $pod (read-only session). Ranks statements by total execution time since
+          stats were last reset, with datname and shared_blks_read per statement. Interpret: keep
+          the rows whose datname is the database step 1 named; the ones with the largest
+          shared_blks_read relative to rows are the scans to fix — quote their normalised text,
+          calls and mean_exec_ms. available=false means pg_stat_statements is not installed: say
+          statement-level attribution is not available and recommend enabling it, do not guess.
+          Query literals are normalised to "?" by design.
+        tool_calls:
+          - tool_id: "tool.query_db_activity"
+            description: "Heaviest statements by total execution time (pg_stat_statements), with database and block reads, normalised."
+            params:
+              engine: "postgres"
+              query_id: "top_statements"
+              container: "postgres"
+              limit: 5
+            fallback:
+              - *cnpg_mcp_top_statements
+      - step: 6
+        title: "Check the rest of the fleet — is this one cluster or a shared configuration gap?"
+        description: >-
+          Every CNPG cluster in the environment is checked here, not just $pod. Interpret:
+          low_hit_ratio_pods lists every other CNPG pod below 90% — name each extra cluster (the
+          pod-name prefix before the last -<ordinal>) so one RCA covers all of them.
+          default_shared_buffers_pods vs cnpg_pods: if most or all pods still run the 128 MiB
+          default, the root cause is a missing standard CNPG parameter baseline, not this one
+          cluster — say so and recommend fixing the baseline once for all clusters.
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Every CNPG pod in the environment below a 90% hit ratio, and how many CNPG pods still run the default 128 MiB shared_buffers."
+            params:
+              queries:
+                - name: low_hit_ratio_pods
+                  unit: "%"
+                  query: 'bottomk(10, (100 * sum by (namespace, pod) (rate(cnpg_pg_stat_database_blks_hit[1h])) / (sum by (namespace, pod) (rate(cnpg_pg_stat_database_blks_hit[1h])) + sum by (namespace, pod) (rate(cnpg_pg_stat_database_blks_read[1h])))) < 90)'
+                - name: default_shared_buffers_pods
+                  query: 'count(max by (namespace, pod) (cnpg_pg_settings_setting{name="shared_buffers"}) <= 16384) or vector(0)'
+                - name: cnpg_pods
+                  query: 'count(max by (namespace, pod) (cnpg_pg_settings_setting{name="shared_buffers"}))'
+    remediation: # suggestion-only — every change here restarts Postgres or changes the app
+      - action: "raise_shared_buffers"
+        description: "When step 2 shows the 128 MiB default (or far under ~25% of the memory limit): set spec.postgresql.parameters.shared_buffers in the Cluster CR to ~25% of the postgres memory limit (e.g. \"1GB\" on a 4 GiB pod, \"3GB\" on a 12 GiB pod). This restarts PostgreSQL: CNPG rolls the replicas first and then switches over the primary, so plan a window. Verify the pod keeps memory headroom afterwards."
+        tool_id: ""
+        requires_approval: true
+      - action: "fix_full_table_scan_queries"
+        description: "When step 3 shows a high rows-read-per-row-fetched ratio for the named database: with pg_stat_statements, rank statements by shared_blks_read / total_exec_time in that database; check pg_stat_user_tables (seq_scan, seq_tup_read) for the tables scanned most; add the missing indexes. This is the real fix when the database is far larger than any reasonable cache."
+        tool_id: ""
+        requires_approval: true
+      - action: "standardise_cnpg_parameters"
+        description: "When step 6 shows several clusters on the default: apply one tested CNPG parameter baseline (shared_buffers, effective_cache_size, work_mem, maintenance_work_mem) to every cluster instead of tuning them one by one."
+        tool_id: ""
+        requires_approval: true
+    escalation: "Platform/DBA owns shared_buffers and the CNPG parameter baseline; the owning application team of the database named in step 1 owns the scan-heavy queries. Raise urgency when step 4 shows sustained multi-core CPU or high read I/O wait — that is a performance problem, not a tuning item."
+    follow_up:
+      - "Verify after the fix: hit ratio per primary should stay above 0.90 — sum by (pod) (rate(cnpg_pg_stat_database_blks_hit{pod=\"<pod>\"}[1h])) / (sum by (pod) (rate(cnpg_pg_stat_database_blks_hit{pod=\"<pod>\"}[1h])) + sum by (pod) (rate(cnpg_pg_stat_database_blks_read{pod=\"<pod>\"}[1h])))."
+      - "After indexing, rows read per second for the named database should drop sharply — sum by (pod) (rate(cnpg_pg_stat_database_tup_returned{pod=\"<pod>\",datname=\"<datname>\"}[1h])) — and the postgres container's CPU with it."
+      - "Leave the alert open while the ratio is below 90%; it clears by itself once the fix holds. Do not silence it — it points at a real gap."
