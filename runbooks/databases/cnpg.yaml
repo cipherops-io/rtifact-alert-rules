@@ -371,6 +371,37 @@ cnpg_mcp_primary_replication: &cnpg_mcp_primary_replication
           ) AS live
     summary_chars: 4000
 
+cnpg_mcp_blocking_tree: &cnpg_mcp_blocking_tree
+  tool_id: "mcp.postgres.execute_query"
+  target: "child"
+  description: "MCP fallback: every session currently blocked by another, the pids blocking it, and the blockers' state, age and literal-masked SQL — on the server the MCP connection reaches."
+  params:
+    arguments:
+      query: |-
+          /* rtifact-diagnostic */ SELECT json_build_object(
+            'server_now', now(),
+            'is_primary', NOT pg_is_in_recovery(),
+            'blocked', COALESCE((
+              SELECT json_agg(to_jsonb(r)) FROM (
+                SELECT w.pid, w.usename, w.application_name, w.datname, w.wait_event_type, w.wait_event,
+                       round(extract(epoch FROM now() - w.query_start)::numeric, 2) AS waiting_seconds,
+                       pg_blocking_pids(w.pid) AS blocked_by,
+                       left(regexp_replace(regexp_replace(w.query, '''[^'']*''', '?', 'g'), '\m[0-9]+(\.[0-9]+)*\M', '?', 'g'), 300) AS query
+                FROM pg_stat_activity w
+                WHERE cardinality(pg_blocking_pids(w.pid)) > 0 AND w.pid <> pg_backend_pid()
+                ORDER BY w.query_start ASC LIMIT 8) r), '[]'::json),
+            'blockers', COALESCE((
+              SELECT json_agg(to_jsonb(r)) FROM (
+                SELECT b.pid, b.usename, b.application_name, b.client_addr::text AS client_addr, b.datname, b.state,
+                       round(extract(epoch FROM now() - b.xact_start)::numeric, 2)   AS tx_age_seconds,
+                       round(extract(epoch FROM now() - b.state_change)::numeric, 2) AS state_age_seconds,
+                       left(regexp_replace(regexp_replace(b.query, '''[^'']*''', '?', 'g'), '\m[0-9]+(\.[0-9]+)*\M', '?', 'g'), 300) AS query
+                FROM pg_stat_activity b
+                WHERE b.pid IN (SELECT unnest(pg_blocking_pids(x.pid)) FROM pg_stat_activity x)
+                ORDER BY b.xact_start ASC NULLS LAST LIMIT 5) r), '[]'::json)
+          ) AS live
+    summary_chars: 4000
+
 common_alerts:
   - name: "CNPGClusterLongRunningTransactionWarning"
     patterns:
@@ -1813,3 +1844,451 @@ common_alerts:
       - "Verify after the fix: hit ratio per primary should stay above 0.90 — sum by (pod) (rate(cnpg_pg_stat_database_blks_hit{pod=\"<pod>\"}[1h])) / (sum by (pod) (rate(cnpg_pg_stat_database_blks_hit{pod=\"<pod>\"}[1h])) + sum by (pod) (rate(cnpg_pg_stat_database_blks_read{pod=\"<pod>\"}[1h])))."
       - "After indexing, rows read per second for the named database should drop sharply — sum by (pod) (rate(cnpg_pg_stat_database_tup_returned{pod=\"<pod>\",datname=\"<datname>\"}[1h])) — and the postgres container's CPU with it."
       - "Leave the alert open while the ratio is below 90%; it clears by itself once the fix holds. Do not silence it — it points at a real gap."
+
+  - name: "CNPGClusterBackendsWaitingOnLocks"
+    patterns:
+      [
+        "CNPGClusterBackendsWaitingOnLocks",
+        "waiting on locks",
+        "blocked waiting on locks",
+        "lock contention",
+        "blocking transaction",
+      ]
+    priority: P2
+    diagnostic_steps:
+      - step: 1
+        title: "Confirm how many sessions are blocked and whether it is growing"
+        description: >-
+          The alert fires when more than 3 backends on $pod wait on a lock for 3 minutes.
+          Interpret: waiting_backends is the live count; a line that keeps climbing means one
+          blocker is holding up more and more sessions (a queue forming behind it); a flat or
+          saw-tooth line means short, repeated contention. longest_tx_by_state names the oldest
+          open transaction and its state — "idle in transaction" with a large age is the classic
+          blocker (a session that took a lock and never committed). commit_rate_per_s dropping
+          while waiting_backends rises => the blocking is stalling real work (HIGH impact).
+          deadlocks_30m > 0 => contention is also producing deadlocks (see CNPGClusterDeadlocks).
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Waiting backends, the oldest open transaction by state, commit rate and deadlocks on the alerting pod."
+            params:
+              queries:
+                - name: waiting_backends
+                  query: 'sum(cnpg_backends_waiting_total{namespace="$namespace",pod="$pod"})'
+                  panel: true
+                  panel_title: "Backends Waiting on Locks"
+                  panel_id: "cnpg-waiting-backends"
+                - name: longest_tx_by_state
+                  unit: "s"
+                  query: 'topk(3, max by (state) (cnpg_backends_max_tx_duration_seconds{namespace="$namespace",pod="$pod"}))'
+                - name: commit_rate_per_s
+                  unit: "tx/s"
+                  query: 'sum(rate(cnpg_pg_stat_database_xact_commit{namespace="$namespace",pod="$pod"}[5m]))'
+                  panel: true
+                  panel_title: "Commit Rate"
+                  panel_id: "cnpg-commit-rate"
+                - name: deadlocks_30m
+                  query: 'sum(increase(cnpg_pg_stat_database_deadlocks{namespace="$namespace",pod="$pod"}[30m]))'
+      - step: 2
+        title: "Name the blocking session and everything waiting behind it (live read)"
+        description: >-
+          Live read on $pod (read-only session). This is the step that names the culprit. The
+          blocking_tree read lists every blocked session with blocked_by (the pids holding the
+          lock), its database, client and SQL. The long_transactions read lists open transactions
+          older than 30s: the pid that appears in blocked_by AND here is the blocker — quote its
+          pid, usename, application_name, datname, state, tx_age_seconds and query. A blocker in
+          state "idle in transaction" is an application that opened a transaction and stopped
+          (leaked connection, missing commit); an "active" blocker is a long statement (often DDL
+          or a bulk UPDATE) holding a lock others need. Name the table if the SQL shows it. If
+          both reads return nothing, the contention has already cleared — say so, quote step 1.
+        tool_calls:
+          - tool_id: "tool.query_db_activity"
+            description: "Every blocked session with the pids blocking it, its database, client and SQL."
+            params:
+              engine: "postgres"
+              query_id: "blocking_tree"
+              container: "postgres"
+              limit: 8
+            fallback:
+              - *cnpg_mcp_blocking_tree
+          - tool_id: "tool.query_db_activity"
+            description: "Open transactions older than 30s (the candidate blockers) with pid, state, ages and SQL."
+            params:
+              engine: "postgres"
+              query_id: "long_transactions"
+              container: "postgres"
+              min_duration_seconds: 30
+              limit: 5
+            fallback:
+              - *cnpg_mcp_long_transactions_30s
+    remediation: # suggestion-only — ending a session rolls back its work
+      - action: "end_the_blocking_session"
+        description: "When step 2 names an idle-in-transaction blocker: confirm with the owning team, then SELECT pg_terminate_backend(<blocker pid>) — its open transaction rolls back and every waiter proceeds. For an active blocker try pg_cancel_backend(<pid>) first."
+        tool_id: ""
+        requires_approval: true
+      - action: "set_session_timeouts"
+        description: "Prevent recurrence: set idle_in_transaction_session_timeout and lock_timeout (per role or in spec.postgresql.parameters) so a stuck client cannot hold locks indefinitely; schedule DDL/bulk updates off-peak."
+        tool_id: ""
+        requires_approval: true
+    escalation: "Owning team of the blocking session's application_name / usename from step 2. Escalate to DBA/platform when waiting backends keep climbing with a falling commit rate."
+    follow_up:
+      - "If the same application keeps blocking, fix its transaction handling (commit promptly, no user wait inside a transaction)."
+      - "Treat together with CNPGClusterLongRunningTransaction and CNPGClusterDeadlocks — the same blocker often drives all three."
+
+  - name: "CNPGClusterDeadlocks"
+    patterns:
+      [
+        "CNPGClusterDeadlocks",
+        "deadlock",
+        "deadlocks",
+        "deadlock detected",
+      ]
+    priority: P2
+    diagnostic_steps:
+      - step: 1
+        title: "Name the database and how often deadlocks happen"
+        description: >-
+          The alert fires per database (datname) when rate(deadlocks) > 0 on $pod. Interpret:
+          deadlocks_30m_by_db names the database(s) — always quote the datname. A handful in 30
+          minutes is two code paths updating the same rows in opposite order; a steady stream is a
+          systematic ordering bug under load. waiting_backends > 0 and rollback_rate_per_s up =>
+          deadlocks are visible to users as failed transactions (each deadlock aborts one).
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Deadlocks per database in the last 30 minutes, current waiting backends and rollback rate on the alerting pod."
+            params:
+              queries:
+                - name: deadlocks_30m_by_db
+                  query: 'sum by (datname) (increase(cnpg_pg_stat_database_deadlocks{namespace="$namespace",pod="$pod"}[30m])) > 0'
+                  panel: true
+                  panel_title: "Deadlocks by Database (30m)"
+                  panel_id: "cnpg-deadlocks-by-db"
+                - name: waiting_backends
+                  query: 'sum(cnpg_backends_waiting_total{namespace="$namespace",pod="$pod"})'
+                - name: rollback_rate_per_s
+                  unit: "tx/s"
+                  query: 'sum(rate(cnpg_pg_stat_database_xact_rollback{namespace="$namespace",pod="$pod"}[5m]))'
+      - step: 2
+        title: "Name the statements and tables involved (logs)"
+        description: >-
+          PostgreSQL logs every deadlock with "ERROR: deadlock detected" followed by DETAIL lines
+          naming both processes, the lock each waited for, the relation (table) and the SQL. This
+          is the only place the exact tables and statements appear — quote them. If the log tail
+          has no deadlock lines, say the detail was not captured in the window (log_lock_waits /
+          log level may be too low) instead of guessing the tables.
+        tool_calls:
+          - tool_id: "tool.read_logs"
+            description: "Postgres container logs — look for 'deadlock detected' with its DETAIL / CONTEXT lines (processes, relations, SQL)."
+            params:
+              tail_lines: 400
+          - tool_id: "tool.query_db_activity"
+            description: "Sessions blocked right now and who blocks them — the same contention may still be live."
+            params:
+              engine: "postgres"
+              query_id: "blocking_tree"
+              container: "postgres"
+              limit: 8
+            fallback:
+              - *cnpg_mcp_blocking_tree
+    remediation: # suggestion-only — application-side fix
+      - action: "fix_lock_ordering"
+        description: "Make the two code paths named in step 2 lock rows/tables in the same order (e.g. sort ids before updating, SELECT ... FOR UPDATE in a fixed order), and keep the transactions short. Retrying on SQLSTATE 40P01 is a safety net, not the fix."
+        tool_id: ""
+        requires_approval: true
+    escalation: "Owning application team of the database named in step 1. Escalate to DBA when deadlocks are continuous and rollback rate is visibly elevated."
+    follow_up:
+      - "Ensure log_lock_waits is on so the next occurrence logs the waiting statements too."
+
+  - name: "CNPGClusterReplicationSlotWALRetained"
+    patterns:
+      [
+        "CNPGClusterReplicationSlotWALRetainedWarning",
+        "CNPGClusterReplicationSlotWALRetainedCritical",
+        "CNPGClusterReplicationSlotWALRetained",
+        "slot is retaining",
+        "retaining wal",
+      ]
+    priority: P1
+    diagnostic_steps:
+      - step: 1
+        title: "Name the slot, how much WAL it holds, whether its consumer is connected, and the room left"
+        description: >-
+          The alert fires when one replication slot (slot_name label) on $pod holds back more than
+          2 GB (Warning) or 10 GB (Critical) of WAL. Quote slot_name and slot_type from the
+          labels. Interpret: slot_active = 0 => nobody consumes the slot — it is a dead slot;
+          follow CNPGClusterDeadReplicationSlot (find the owner replica, or drop the orphan).
+          slot_active = 1 => the consumer is connected but slow: for a physical _cnpg_<cluster>_<n>
+          slot that is replica <cluster>-<n> lagging (step 2); for a logical slot it is an external
+          consumer (CDC/Debezium connector) that is behind. alert_pod_in_recovery = 1 => the alert
+          came from a standby's copy of the slot; report the primary's slot instead.
+          slot_growth_1h > 0 => still climbing. worst_data_volume_used_pct says how close pg_wal
+          (which shares the data volume) is to filling it — at 100% PostgreSQL stops.
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Worst data-volume utilisation and pg_wal size across the cluster."
+            params:
+              queries: *storage_panels
+          - tool_id: "tool.query_metrics"
+            description: "The slots holding the most WAL on the alerting pod (slot_name, slot_type), whether each is active, their growth over 1h, and whether the pod is a standby."
+            params:
+              queries:
+                - name: slot_retained_bytes
+                  unit: "B"
+                  query: 'topk(3, max by (pod, slot_name, slot_type) (cnpg_pg_replication_slots_pg_wal_lsn_diff{namespace="$namespace",pod="$pod"}))'
+                  panel: true
+                  panel_title: "WAL Retained by Slot"
+                  panel_id: "cnpg-slot-wal-retained"
+                - name: slot_active
+                  query: 'max by (slot_name) (cnpg_pg_replication_slots_active{namespace="$namespace",pod="$pod"}) and on (slot_name) topk(3, max by (slot_name) (cnpg_pg_replication_slots_pg_wal_lsn_diff{namespace="$namespace",pod="$pod"}))'
+                - name: slot_growth_1h
+                  unit: "B"
+                  query: 'topk(3, max by (slot_name) (delta(cnpg_pg_replication_slots_pg_wal_lsn_diff{namespace="$namespace",pod="$pod"}[1h])))'
+                - name: alert_pod_in_recovery
+                  query: 'max(cnpg_pg_replication_in_recovery{namespace="$namespace",pod="$pod"})'
+      - step: 2
+        title: "Find why the consumer is behind (primary's view of every standby and slot)"
+        description: >-
+          Read through the primary. Interpret: standbys[] gives each replica (application_name is
+          the pod name) with write/flush/replay lag — the one matching the slot's ordinal with a
+          large replay_lag_bytes is the slow replica; quote its name and lag. slots[] lists every
+          slot with active and retained_wal_bytes — confirm the slot from step 1. replica_lag_by_pod
+          shows the lag trend per replica. A replica missing from standbys[] while its slot is
+          active=false is disconnected (see CNPGClusterReplicaWALReceiverDown).
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Replication lag per pod across the cluster."
+            params:
+              queries:
+                - name: replica_lag_by_pod
+                  unit: "s"
+                  query: 'max by (pod) (cnpg_pg_replication_lag{namespace="$namespace",pod=~"$service-[0-9]+"})'
+                  panel: true
+                  panel_title: "Replication Lag by Pod"
+                  panel_id: "cnpg-replication-lag-by-pod"
+          - tool_id: "tool.query_db_activity"
+            description: "Live replication view: per-standby lag and every slot's retained WAL."
+            params:
+              engine: "postgres"
+              query_id: "replication"
+              container: "postgres"
+              limit: 10
+            fallback:
+              - *cnpg_mcp_replication
+          - *cnpg_mcp_primary_replication
+    remediation: # suggestion-only — dropping a slot breaks its consumer
+      - action: "recover_or_drop_slot"
+        description: "Inactive slot (step 1): follow CNPGClusterDeadReplicationSlot — recover the owner replica, or, once confirmed orphaned, SELECT pg_drop_replication_slot('<slot_name>'). Active but lagging: fix the slow consumer named in step 2 (replica IO/network, or the CDC connector)."
+        tool_id: ""
+        requires_approval: true
+      - action: "buy_disk_headroom"
+        description: "Critical and the volume is near full: expand the PVC (spec.storage.size) before PostgreSQL stops, then fix the consumer."
+        tool_id: ""
+        requires_approval: true
+      - action: "cap_slot_retention"
+        description: "Prevent recurrence: set max_slot_wal_keep_size in spec.postgresql.parameters so one slot cannot fill the volume (the slot is invalidated instead)."
+        tool_id: ""
+        requires_approval: true
+    escalation: "DBA/platform for Critical (the volume will fill). For a logical slot, also the team that owns the CDC consumer named by slot_name."
+    follow_up:
+      - "Watch slot_retained_bytes fall after the consumer catches up; WAL is freed at the next checkpoint."
+
+  - name: "CNPGClusterBackupFailingOrOverdue"
+    patterns:
+      [
+        "CNPGClusterLastBackupFailed",
+        "CNPGClusterBackupOverdue",
+        "backup failed",
+        "failed backup",
+        "backup overdue",
+        "last available backup",
+      ]
+    priority: P1
+    diagnostic_steps:
+      - step: 1
+        title: "Establish the backup timeline and whether WAL archiving still works"
+        description: >-
+          CNPGClusterLastBackupFailed: a failed backup is newer than the last good one.
+          CNPGClusterBackupOverdue: the last good backup is more than 24h old. Clusters on the
+          Barman Cloud plugin report barman_cloud_* metrics; older clusters report cnpg_collector_*
+          — use whichever has values and say which. Quote the age of the last good backup in hours
+          and when the last failure happened. Interpret: last failure newer than last success =>
+          backups are broken now. Overdue with NO recent failure => backups are not being attempted
+          at all (ScheduledBackup suspended, deleted or mis-scheduled). wal_archive_failures_1h > 0
+          or a large secs_since_last_archival => WAL archiving to the object store is failing too —
+          point-in-time recovery is not possible past the last archived WAL; that raises the risk
+          from "stale backup" to "data-loss exposure" (shared cause is usually object-store
+          credentials, bucket permissions or network).
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Seconds since the last good and last failed backup (plugin and legacy metrics), WAL archive failures in 1h and seconds since the last archived WAL."
+            params:
+              queries:
+                - name: secs_since_last_good_backup_plugin
+                  unit: "s"
+                  query: 'time() - max(barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="$namespace",pod=~"$service-[0-9]+"} > 0)'
+                - name: secs_since_last_failed_backup_plugin
+                  unit: "s"
+                  query: 'time() - max(barman_cloud_cloudnative_pg_io_last_failed_backup_timestamp{namespace="$namespace",pod=~"$service-[0-9]+"} > 0)'
+                - name: secs_since_last_good_backup
+                  unit: "s"
+                  query: 'time() - max(cnpg_collector_last_available_backup_timestamp{namespace="$namespace",pod=~"$service-[0-9]+"} > 0)'
+                - name: secs_since_last_failed_backup
+                  unit: "s"
+                  query: 'time() - max(cnpg_collector_last_failed_backup_timestamp{namespace="$namespace",pod=~"$service-[0-9]+"} > 0)'
+                - name: wal_archive_failures_1h
+                  query: 'sum(increase(cnpg_pg_stat_archiver_failed_count{namespace="$namespace",pod=~"$service-[0-9]+"}[1h]))'
+                  panel: true
+                  panel_title: "WAL Archive Failures (1h)"
+                  panel_id: "cnpg-wal-archive-failures"
+                - name: secs_since_last_archival
+                  unit: "s"
+                  query: 'min(cnpg_pg_stat_archiver_seconds_since_last_archival{namespace="$namespace",pod=~"$service-[0-9]+"})'
+      - step: 2
+        title: "Read the backup error (logs)"
+        description: >-
+          The instance manager logs the barman-cloud error for a failed backup or WAL archive
+          (look for "barman-cloud-backup", "barman-cloud-wal-archive", "backup failed",
+          AccessDenied / NoSuchBucket / credential / timeout / connection errors). Quote the error
+          line: it decides the fix — credentials or bucket permission (rotate/fix the secret),
+          bucket or endpoint missing, network/timeout, or disk/space on the pod. If the logs show
+          no backup activity at all in the window and nothing failed, the ScheduledBackup is not
+          firing — say so.
+        tool_calls:
+          - tool_id: "tool.read_logs"
+            description: "Postgres / instance-manager logs — barman-cloud backup and WAL-archive errors."
+            params:
+              tail_lines: 400
+    remediation: # suggestion-only
+      - action: "fix_object_store_access"
+        description: "When step 2 shows an auth/permission/bucket error: fix the backup credentials secret or bucket policy referenced by the cluster's backup / ObjectStore configuration, then trigger an on-demand Backup to confirm."
+        tool_id: ""
+        requires_approval: true
+      - action: "restore_backup_schedule"
+        description: "When backups are overdue with no failures: check the ScheduledBackup for this cluster (exists, not suspended, schedule correct) and run an on-demand Backup."
+        tool_id: ""
+        requires_approval: true
+    escalation: "Platform/DBA. Urgent when WAL archiving is failing as well (step 1) — recovery point is not protected."
+    follow_up:
+      - "Confirm a new successful backup: secs_since_last_good_backup should drop to minutes."
+
+  - name: "CNPGClusterFencedOrSwitchoverRequired"
+    patterns:
+      [
+        "CNPGClusterFenced",
+        "CNPGClusterManualSwitchoverRequired",
+        "is fenced",
+        "fencing",
+        "manual switchover",
+        "switchover is required",
+      ]
+    priority: P1
+    diagnostic_steps:
+      - step: 1
+        title: "Say which pod is fenced / needs a switchover, its role, and whether the cluster still serves"
+        description: >-
+          CNPGClusterFenced: the pod has the CNPG fencing annotation — PostgreSQL is stopped on it
+          on purpose (an operator fenced it, usually for maintenance or investigation). Nothing
+          recovers on its own until someone unfences it. CNPGClusterManualSwitchoverRequired: CNPG
+          wants to move the primary (e.g. a pending restart or upgrade with
+          primaryUpdateMethod=switchover/supervised) and is waiting for a human. Interpret per pod:
+          in_recovery = 0 is the primary, 1 a replica — a fenced PRIMARY means writes are down
+          unless a failover happened (primary_uptime_seconds is small and another pod is now
+          in_recovery=0). ready_instances (pods whose instance manager is up) vs instances says how much redundancy is left. Quote the
+          pod name, its role, and ready/total instances.
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Fencing and switchover flags per pod, which pod is primary, ready vs total instances, recent switchovers and primary uptime."
+            params:
+              queries:
+                - name: fenced_by_pod
+                  query: 'max by (pod) (cnpg_collector_fencing_on{namespace="$namespace",pod=~"$service-[0-9]+"})'
+                - name: switchover_required_by_pod
+                  query: 'max by (pod) (cnpg_collector_manual_switchover_required{namespace="$namespace",pod=~"$service-[0-9]+"})'
+                - name: in_recovery_by_pod
+                  query: 'max by (pod) (cnpg_pg_replication_in_recovery{namespace="$namespace",pod=~"$service-[0-9]+"})'
+                - name: ready_instances
+                  query: 'count(cnpg_collector_up{namespace="$namespace",pod=~"$service-[0-9]+"} == 1) or vector(0)'
+                - name: instances
+                  query: 'count(cnpg_collector_up{namespace="$namespace",pod=~"$service-[0-9]+"})'
+                - name: primary_uptime_seconds
+                  unit: "s"
+                  query: 'max(time() - cnpg_pg_postmaster_start_time{namespace="$namespace",pod=~"$service-[0-9]+"} and on (pod) (cnpg_pg_replication_in_recovery{namespace="$namespace",pod=~"$service-[0-9]+"} == 0))'
+          - tool_id: "tool.query_metrics"
+            description: "Cluster-wide per-pod CPU and memory."
+            params:
+              queries: *infra_panels
+      - step: 2
+        title: "Find why (logs)"
+        description: >-
+          The instance manager logs fencing and switchover decisions. Quote the reason line (who
+          or what fenced the instance, or which pending change requires the switchover). If the
+          logs do not say, state that the reason must come from the operator who set the
+          annotation — do not guess.
+        tool_calls:
+          - tool_id: "tool.read_logs"
+            description: "Instance-manager logs for fencing / switchover / pending-restart messages."
+            params:
+              tail_lines: 300
+    remediation: # suggestion-only — both change cluster topology
+      - action: "unfence_instance"
+        description: "Once the reason for fencing is resolved: kubectl cnpg fencing off <cluster> <instance> (or remove the cnpg.io/fencedInstances annotation)."
+        tool_id: ""
+        requires_approval: true
+      - action: "perform_switchover"
+        description: "For a required switchover: in a quiet window, kubectl cnpg promote <cluster> <healthy replica> so CNPG can finish the pending update."
+        tool_id: ""
+        requires_approval: true
+    escalation: "Platform/DBA immediately when the fenced or switchover-pending pod is the primary or ready instances are below 2."
+
+  - name: "CNPGClusterMetricsCollectionFailing"
+    patterns:
+      [
+        "CNPGClusterMetricsCollectionFailing",
+        "metrics collector reported an error",
+        "metrics collection failing",
+        "collection error",
+      ]
+    priority: P3
+    diagnostic_steps:
+      - step: 1
+        title: "Confirm the collector error and how blind the other CNPG alerts are"
+        description: >-
+          cnpg_collector_last_collection_error > 0 means the instance manager's last scrape of
+          PostgreSQL failed on $pod, so the other cnpg_* values from this pod may be stale or
+          missing. Interpret: collector_up = 1 with the error => PostgreSQL answered but one or
+          more monitoring queries failed (often a custom monitoring query broken by a schema or
+          version change, or a permissions issue). collector_up = 0 => the instance is down
+          (see CNPGClusterDown). secs_since_last_update large => metrics are frozen. pods_with_error
+          shows whether it is one pod or the whole cluster (cluster-wide => a shared monitoring
+          ConfigMap/query is broken).
+        tool_calls:
+          - tool_id: "tool.query_metrics"
+            description: "Collector up/error on the alerting pod, seconds since the last metric update, and which pods of the cluster report the error."
+            params:
+              queries:
+                - name: collector_up
+                  query: 'min(cnpg_collector_up{namespace="$namespace",pod="$pod"})'
+                - name: collector_last_error
+                  query: 'max(cnpg_collector_last_collection_error{namespace="$namespace",pod="$pod"})'
+                - name: secs_since_last_update
+                  unit: "s"
+                  query: 'max(time() - cnpg_last_update_timestamp{namespace="$namespace",pod="$pod"})'
+                - name: pods_with_error
+                  query: 'max by (pod) (cnpg_collector_last_collection_error{namespace="$namespace",pod=~"$service-[0-9]+"}) > 0'
+      - step: 2
+        title: "Name the failing monitoring query (logs)"
+        description: >-
+          The instance manager logs which monitoring query failed and the PostgreSQL error
+          (e.g. "relation does not exist", "permission denied", "function ... does not exist").
+          Quote the query name and error — that is the RCA. If it is a custom query, name the
+          monitoring ConfigMap it comes from if the log shows it.
+        tool_calls:
+          - tool_id: "tool.read_logs"
+            description: "Instance-manager logs — failing monitoring query name and PostgreSQL error."
+            params:
+              tail_lines: 300
+    remediation: # suggestion-only
+      - action: "fix_monitoring_query"
+        description: "Fix or remove the failing custom monitoring query named in step 2 (spec.monitoring.customQueriesConfigMap), or grant the missing privilege (pg_monitor) to the monitoring role."
+        tool_id: ""
+        requires_approval: true
+    escalation: "Platform/observability team; low urgency unless collector_up = 0 or several pods are affected."
