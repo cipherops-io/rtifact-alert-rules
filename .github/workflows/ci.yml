@@ -51,6 +51,8 @@ jobs:
           python-version: '3.12'
       - run: pip install pyyaml
       - run: python3 scripts/validate_labels.py
+      - name: Every alert with a YAML runbook has exactly one entry
+        run: python3 scripts/check_runbook_coverage.py
 
   catalog-fresh:
     name: catalog is up to date

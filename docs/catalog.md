@@ -196,7 +196,7 @@
 | `RedisOutOfConfiguredMaxmemory` | critical | P1 | 2m | cause | `redis_memory_max_bytes > 0 and redis_memory_used_bytes / redis_memory_max_bytes…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisMemoryFragmentationHigh` | warning | P3 | 10m | cause | `redis_mem_fragmentation_ratio > 1.5` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisEvictedKeysHigh` | warning | P2 | 5m | cause | `rate(redis_evicted_keys_total[5m]) > 100` | [redis.yaml](runbooks/databases/redis.yaml) |
-| `RedisKeyspaceHitRatioLow` | warning | P2 | 10m | cause | `( ( rate(redis_keyspace_hits_total[5m]) / ( rate(redis_keyspace_hits_total[5m])…` | [redis.yaml](runbooks/databases/redis.yaml) |
+| `RedisKeyspaceHitRatioLow` | warning | P2 | 10m | cause | `( ( rate(redis_keyspace_hits_total[5m]) / (rate(redis_keyspace_hits_total[5m]) …` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisTooManyConnections` | warning | P2 | 2m | cause | `redis_config_maxclients > 0 and redis_connected_clients / redis_config_maxclien…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisConnectedClientsHigh` | warning | P2 | 5m | cause | `redis_config_maxclients > 0 and redis_connected_clients / redis_config_maxclien…` | [redis.yaml](runbooks/databases/redis.yaml) |
 | `RedisRejectedConnections` | warning | P2 | 1m | symptom | `increase(redis_rejected_connections_total[1m]) > 5` | [redis.yaml](runbooks/databases/redis.yaml) |
@@ -355,14 +355,14 @@
 | `KubePodCPUThrottlingHigh` | warning | P2 | 10m | cause | `( ( sum by (rtf_cluster_id, rtf_env, namespace, pod, container) ( rate(containe…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePodCPUNearLimit` | warning | P3 | 15m | cause | `( max by (rtf_cluster_id, rtf_env, namespace, pod, container) ( rate(container_…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeContainerWaiting` | warning | P2 | 1h | cause | `kube_pod_container_status_waiting_reason{reason!="ContainerCreating"} == 1` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
-| `KubePodNotReady` | warning | P2 | 15m | symptom | `kube_pod_status_ready{condition="true"} == 0 unless on(namespace, pod) kube_pod…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
+| `KubePodNotReady` | warning | P2 | 15m | symptom | `kube_pod_status_ready{condition="true"} == 0 and on (rtf_cluster_id, rtf_env, n…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeDeploymentReplicasMismatch` | warning | P2 | 15m | symptom | `kube_deployment_spec_replicas != kube_deployment_status_replicas_available` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeDeploymentRolloutStuck` | warning | P2 | 15m | cause | `kube_deployment_status_condition{condition="Progressing",status="false"} == 1` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeStatefulSetReplicasMismatch` | warning | P2 | 0m | symptom | `sum_over_time((kube_statefulset_status_replicas_ready < bool kube_statefulset_r…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeStatefulSetQuorumLost` | critical | P1 | 5m | symptom | `kube_statefulset_status_replicas_ready < floor(kube_statefulset_replicas / 2) +…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeDaemonSetNotScheduled` | warning | P2 | 15m | symptom | `kube_daemonset_status_desired_number_scheduled != kube_daemonset_status_number_…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePodImagePullBackOff` | warning | P2 | 5m | symptom | `max without (reason) ( max_over_time(kube_pod_container_status_waiting_reason{r…` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
-| `KubeJobFailed` | warning | P2 | 15m | symptom | `kube_job_status_failed > 0 and kube_job_status_succeeded == 0` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
+| `KubeJobFailed` | warning | P2 | 15m | symptom | `max by (rtf_cluster_id, rtf_env, namespace, job_name) (kube_job_status_failed) …` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubeCronJobSuspended` | warning | P3 | 1h | cause | `kube_cronjob_spec_suspend == 1` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePodEvicted` | warning | P2 | 0m | symptom | `kube_pod_status_reason{reason="Evicted"} == 1` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
 | `KubePodPendingTooLong` | warning | P2 | 15m | cause | `kube_pod_status_phase{phase="Pending"} == 1` | [workloads.yaml](runbooks/kubernetes/workloads.yaml) |
@@ -557,4 +557,4 @@
 
 ---
 
-_370 alerts across 31 files in 8 categories._
+_369 alerts across 31 files in 8 categories._
