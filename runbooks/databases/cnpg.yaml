@@ -73,26 +73,24 @@ storage_panels: &storage_panels
     panel_title: "pg_wal Directory Size"
     panel_id: "cnpg-pg-wal-dir-bytes"
 
-# ── MCP Postgres (fallback + the primary's view) ─────────────────────────────
-# The tool.query_db_activity steps read the ALERTING POD through the tenant
-# tunnel. Each also carries `fallback: mcp.postgres.execute_query` with the same
-# view, which runs ONLY when the tunnel read failed (no pods/exec, pod gone,
-# managed Postgres). Every MCP call here is `target: child`: it runs only when a
-# platform routing rule (mcp.mcp_config_registry) maps the alert to the MCP
-# operator for THIS CNPG cluster (e.g. payload.impacted_entities.pod regex
-# ^<cluster>-[0-9]+$); with no matching rule it is NOT RUN, so it never reads a
-# different database. An MCP connection reaches ONE server — normally the
-# cluster's primary through its -rw service — so the result's is_primary says
-# which side was read; never present it as the alerting pod's own state when it
-# is not. Needs the connection's user to hold pg_monitor (else other sessions'
-# query text reads "<insufficient privilege>") and pg_stat_statements for
-# top_statements. Query text is literal-masked in SQL ('?'); every statement is
-# tagged rtifact-diagnostic so top_statements leaves forge's own reads out.
+# ── Live PostgreSQL reads (MCP) ──────────────────────────────────────────────
+# Every call is `target: child`: it runs only when a platform routing rule
+# (mcp.mcp_config_registry) maps the alert to the MCP operator for THIS CNPG
+# cluster (e.g. payload.impacted_entities.pod regex ^<cluster>-[0-9]+$); with no
+# matching rule it is NOT RUN, so it never reads a different database.
+# An MCP connection reaches ONE server, normally the cluster's primary through its
+# -rw service, which may not be the alerting pod. is_primary says which side was
+# read; never present the result as the alerting pod's own state when it is not,
+# and never read "no rows" as "it cleared" while the metrics still show the problem.
+# Needs the connection's user to hold pg_monitor (else other sessions' query text
+# reads "<insufficient privilege>") and pg_stat_statements for top_statements.
+# Query text is literal-masked in SQL ('?'); every statement is tagged
+# rtifact-diagnostic so top_statements leaves forge's own reads out.
 
 cnpg_mcp_long_transactions: &cnpg_mcp_long_transactions
   tool_id: "mcp.postgres.execute_query"
   target: "child"
-  description: "MCP fallback: open transactions older than 60s with pid, state, ages, wait event, blockers and literal-masked SQL — on the server the MCP connection reaches."
+  description: "Live read: open transactions older than 60s with pid, state, ages, wait event, blockers and literal-masked SQL — on the server the MCP connection reaches."
   params:
     arguments:
       query: |-
@@ -131,7 +129,7 @@ cnpg_mcp_long_transactions: &cnpg_mcp_long_transactions
 cnpg_mcp_long_transactions_30s: &cnpg_mcp_long_transactions_30s
   tool_id: "mcp.postgres.execute_query"
   target: "child"
-  description: "MCP fallback: open transactions older than 30s (on a standby these can hold up WAL replay) — on the server the MCP connection reaches."
+  description: "Live read: open transactions older than 30s (on a standby these can hold up WAL replay) — on the server the MCP connection reaches."
   params:
     arguments:
       query: |-
@@ -170,7 +168,7 @@ cnpg_mcp_long_transactions_30s: &cnpg_mcp_long_transactions_30s
 cnpg_mcp_connections: &cnpg_mcp_connections
   tool_id: "mcp.postgres.execute_query"
   target: "child"
-  description: "MCP fallback: connection breakdown (totals vs max_connections, state mix, top clients, active waits) — on the server the MCP connection reaches."
+  description: "Live read: connection breakdown (totals vs max_connections, state mix, top clients, active waits) — on the server the MCP connection reaches."
   params:
     arguments:
       query: |-
@@ -211,7 +209,7 @@ cnpg_mcp_connections: &cnpg_mcp_connections
 cnpg_mcp_top_statements: &cnpg_mcp_top_statements
   tool_id: "mcp.postgres.execute_query"
   target: "child"
-  description: "MCP fallback: heaviest statements by total execution time (pg_stat_statements), literal-masked."
+  description: "Live read: heaviest statements by total execution time (pg_stat_statements), literal-masked."
   params:
     arguments:
       query: |-
@@ -233,54 +231,16 @@ cnpg_mcp_top_statements: &cnpg_mcp_top_statements
           ) AS live
     summary_chars: 4000
 
-cnpg_mcp_replication: &cnpg_mcp_replication
-  tool_id: "mcp.postgres.execute_query"
-  target: "child"
-  description: "MCP fallback: replication view — per-standby lag (seconds and bytes) and slots when read on the primary, replay delay when read on a standby."
-  params:
-    arguments:
-      query: |-
-          /* rtifact-diagnostic */ SELECT json_build_object(
-            'server_now', now(),
-            'is_primary', NOT pg_is_in_recovery(),
-            'standbys', COALESCE((
-              SELECT json_agg(to_jsonb(r)) FROM (
-                SELECT application_name, client_addr::text AS client_addr, state, sync_state,
-                       round(extract(epoch FROM write_lag)::numeric, 3)  AS write_lag_seconds,
-                       round(extract(epoch FROM flush_lag)::numeric, 3)  AS flush_lag_seconds,
-                       round(extract(epoch FROM replay_lag)::numeric, 3) AS replay_lag_seconds,
-                       pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_receive_lsn()
-                                            ELSE pg_current_wal_lsn() END, replay_lsn)::bigint AS replay_lag_bytes,
-                       round(extract(epoch FROM now() - reply_time)::numeric, 1) AS last_reply_age_seconds
-                FROM pg_stat_replication
-                ORDER BY replay_lag_bytes DESC NULLS FIRST LIMIT 10) r), '[]'::json),
-            'slots', COALESCE((
-              SELECT json_agg(to_jsonb(r)) FROM (
-                SELECT slot_name, slot_type, active, wal_status,
-                       pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_receive_lsn()
-                                            ELSE pg_current_wal_lsn() END, restart_lsn)::bigint AS retained_wal_bytes
-                FROM pg_replication_slots
-                ORDER BY retained_wal_bytes DESC NULLS LAST LIMIT 10) r), '[]'::json),
-            'standby', CASE WHEN pg_is_in_recovery() THEN json_build_object(
-                'replay_delay_seconds',
-                  round(extract(epoch FROM now() - pg_last_xact_replay_timestamp())::numeric, 1),
-                'receive_replay_gap_bytes',
-                  pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())::bigint,
-                'wal_receiver_status', (SELECT status FROM pg_stat_wal_receiver LIMIT 1),
-                'sender_host', (SELECT sender_host FROM pg_stat_wal_receiver LIMIT 1)) END
-          ) AS live
-    summary_chars: 4000
-
 cnpg_mcp_vacuum: &cnpg_mcp_vacuum
   tool_id: "mcp.postgres.execute_query"
   target: "child"
-  description: "MCP fallback: dead rows, oldest-frozen tables, running vacuums and xmin-horizon holders — in the alert's database (datname); when the alert names none, in the database the MCP connection is configured for."
+  description: "Live read: dead rows, oldest-frozen tables, running vacuums and xmin-horizon holders — in the alert's database (datname)."
   params:
     arguments:
-      # Dropped when the alert carries no datname; the call then runs on the
-      # connection's own database.
+      # forge does not run a call whose placeholder has no value, so an alert with
+      # no datname uses the fallback below.
       database: "$datname"
-      query: |-
+      query: &cnpg_vacuum_sql |-
           /* rtifact-diagnostic */ SELECT json_build_object(
             'server_now', now(),
             'database', current_database(),
@@ -332,6 +292,14 @@ cnpg_mcp_vacuum: &cnpg_mcp_vacuum
               'oldest_standby_feedback_xmin_age', (SELECT max(age(backend_xmin)) FROM pg_stat_replication))
           ) AS live
     summary_chars: 4000
+  fallback:
+    - tool_id: "mcp.postgres.execute_query"
+      target: "child"
+      description: "Same read in the connection's own database: tables describe only that database; xmin_horizon and the per-database ages cover the whole server."
+      params:
+        arguments:
+          query: *cnpg_vacuum_sql
+        summary_chars: 4000
 
 cnpg_mcp_primary_replication: &cnpg_mcp_primary_replication
   tool_id: "mcp.postgres.execute_query"
@@ -374,7 +342,7 @@ cnpg_mcp_primary_replication: &cnpg_mcp_primary_replication
 cnpg_mcp_blocking_tree: &cnpg_mcp_blocking_tree
   tool_id: "mcp.postgres.execute_query"
   target: "child"
-  description: "MCP fallback: every session currently blocked by another, the pids blocking it, and the blockers' state, age and literal-masked SQL — on the server the MCP connection reaches."
+  description: "Live read: every session currently blocked by another, the pids blocking it, and the blockers' state, age and literal-masked SQL — on the server the MCP connection reaches."
   params:
     arguments:
       query: |-
@@ -604,13 +572,15 @@ common_alerts:
         title: "Name the exact query, pid and client that owns the transaction (live pg_stat_activity read)"
         description: >-
           This is the only step that can name the culprit: it reads pg_stat_activity
-          live on $pod through the tenant tunnel (read-only session, 5s statement
-          timeout). Report the pid, the SQL, and the owning client VERBATIM from
+          live through the MCP connection. Report the pid, the SQL, and the owning client VERBATIM from
           this step — never paraphrase or invent query text, and never take the SQL
           from a metric (no cnpg_* metric carries query text).
-          Interpret: no backends returned => the transaction cleared between the alert
-          firing and this read; state that it self-resolved, cite the metric age from
-          step 1, and stop — do NOT name a culprit. state="active" => the returned SQL
+          Interpret: no backends returned AND step 1 is back under the threshold => the
+          transaction cleared; state that it self-resolved, cite the metric age from
+          step 1, and stop — do NOT name a culprit. No backends returned, or none as old
+          as step 1's tx_age_seconds, while step 1 is still over the threshold => the
+          connection reached a different instance than $pod (is_primary says which side);
+          say the culprit was not identified and that this query must be run on $pod. state="active" => the returned SQL
           IS the running query and IS the root cause; quote it, name its pid, and
           attribute impact to it. state="idle in transaction" => the returned SQL is
           the LAST statement the session executed BEFORE it went idle, NOT a running
@@ -622,27 +592,17 @@ common_alerts:
           blocking pid(s) as the cause of the blocked backends from step 3.
           Note: query literals are normalised to "?" by design (the text is stored and
           sent to an LLM) — report the shape of the query, and do not claim to know the
-          specific parameter values. If this step failed or was unavailable (tunnel
-          down, RBAC missing, pod gone), say explicitly that the exact query could not
+          specific parameter values. If this step failed or was NOT RUN (no
+          routing rule for this cluster), say explicitly that the exact query could not
           be read and fall back to the metric-only classification from step 2.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live pg_stat_activity on the alerting pod: pid, state, transaction/query age, wait event, blocking pids, owning client and the SQL text."
-            params:
-              engine: "postgres"
-              query_id: "long_transactions"
-              container: "postgres"
-              min_duration_seconds: 60
-              limit: 5
-            fallback:
-              - *cnpg_mcp_long_transactions
+          - *cnpg_mcp_long_transactions
       - step: 7
         title: "Measure the damage — dead rows piling up and vacuum held back (live read)"
         description: >-
           A long transaction's cost is not the query itself but the snapshot it pins: while it
           is open, vacuum cannot remove rows deleted after it began, so dead rows accumulate
-          and tables bloat. This live read (read-only session on $pod, in the largest
-          application database) shows it. Interpret: xmin_horizon.oldest_backend is the
+          and tables bloat. This live read (in the alert's database) shows it. Interpret: xmin_horizon.oldest_backend is the
           session pinning the horizon — if its pid matches the step 6 culprit, the transaction
           IS what blocks vacuum; quote its xmin_age and tx_age_seconds. tables[] with high
           n_dead_tup / dead_pct and last_autovacuum older than the transaction start => bloat
@@ -652,15 +612,7 @@ common_alerts:
           horizon — say so instead of blaming the transaction alone. If this step failed, report
           the bloat impact as not verified.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live vacuum view on the alerting pod: tables with the most dead rows, running vacuums, and what holds the xmin horizon."
-            params:
-              engine: "postgres"
-              query_id: "vacuum"
-              container: "postgres"
-              limit: 5
-            fallback:
-              - *cnpg_mcp_vacuum
+          - *cnpg_mcp_vacuum
     remediation: # suggestion-only — forge.* are never auto-executed; CNPG backends must be cleared via psql, not k8s
       - action: "cancel_long_running_query"
         description: "ONLY when step 2 shows state=active AND step 3/4 prove impact (waiting backends, commit-rate drop, or deadlocks). Cancel the offending query (non-destructive, keeps the connection): connect to $pod and run SELECT pg_cancel_backend(<pid>) using the pid step 6 reported — quote that pid in the action, do not tell the operator to go find it."
@@ -916,49 +868,29 @@ common_alerts:
                 - name: archive_failures_30m
                   query: 'sum(increase(cnpg_pg_stat_archiver_failed_count{namespace="$namespace",pod=~"$service-[0-9]+"}[30m])) or vector(0)'
       - step: 4
-        title: "Read replication live on the alerting pod — lag per standby, slots, and replay conflicts"
+        title: "Read replication live — lag per standby, slots, and long transactions"
         description: >-
-          Live read on $pod (read-only session). On the PRIMARY (is_primary=true) standbys[]
-          gives each replica's write/flush/replay lag in seconds AND replay_lag_bytes — name the
-          laggiest application_name and say whether the gap is time-only (idle primary: no new
-          WAL, so lag seconds grow while bytes stay ~0 — NOT a real lag) or bytes too (real
-          backlog). On a STANDBY (is_primary=false) the standby block gives replay_delay_seconds
-          and receive_replay_gap_bytes: a large receive_replay_gap_bytes with wal_receiver_status
-          "streaming" => WAL arrives but replay is slow (CPU/IO, or a conflicting query — see the
-          second call); wal_receiver_status not "streaming" => the replica is disconnected
-          (network / primary side). slots[].retained_wal_bytes large => the lagging replica's
-          slot is pinning WAL on the primary (disk risk). The second call lists long transactions
-          on this pod: on a standby, a long-running read query is the classic cause of replay
-          pausing (recovery conflict / hot_standby_feedback) — name it if present. The third call is the PRIMARY's
-          view through the MCP connection (only when a routing rule maps this cluster;
-          otherwise NOT RUN): read_on is_primary=true, standbys[] lists EVERY replica by
-          application_name (= pod name) with lag in seconds and bytes. Use it to name the
-          replica that is actually behind and to separate the two cases: ONLY the alerting
-          replica behind (others current) => that replica's problem — its CPU/IO, network or a
-          replay conflict from the first two calls; ALL replicas behind by similar bytes =>
-          the primary is producing WAL faster than they replay (write burst, cross-check
+          Both calls read the instance the MCP connection reaches, normally the PRIMARY, not
+          the alerting replica. The first call lists long transactions there. The second is the
+          replication view: with is_primary=true, standbys[] lists EVERY replica by
+          application_name (= pod name) with write/flush/replay lag in seconds and bytes. Name
+          the laggiest one and say whether the gap is time-only (idle primary: no new WAL, so lag
+          seconds grow while bytes stay ~0 — NOT a real lag) or bytes too (real backlog). ONLY
+          the alerting replica behind (others current) => that replica's problem — its CPU/IO,
+          network or a replay conflict; ALL replicas behind by similar bytes => the primary is
+          producing WAL faster than they replay (write burst, cross-check
           wal_generation_bytes_per_s in step 3). A standby missing from standbys[] is
-          disconnected. If is_primary=false the connection reached a replica, so this is not
-          the primary's view — say so. If a call failed, say the live view was not available
-          and keep the metric-based reading.
+          disconnected. slots[].retained_wal_bytes large => the lagging replica's slot is pinning
+          WAL on the primary (disk risk). A replay conflict (a long read query on the replica
+          pausing replay) is visible only on the replica itself: with is_primary=true an empty
+          first call does NOT rule it out — say it was not checked. If is_primary=false the
+          connection reached a replica: the standby block gives its replay_delay_seconds,
+          receive_replay_gap_bytes and wal_receiver_status, and a long read query in the first
+          call is the classic cause of paused replay — say this is not the primary's view. If a
+          call failed or was NOT RUN, say the live view was not available and keep the
+          metric-based reading.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live replication view: per-standby lag (seconds and bytes), slots with retained WAL, and the standby's own replay delay."
-            params:
-              engine: "postgres"
-              query_id: "replication"
-              container: "postgres"
-              limit: 5
-          - tool_id: "tool.query_db_activity"
-            description: "Long-running transactions on the alerting pod — on a standby these can hold up WAL replay."
-            params:
-              engine: "postgres"
-              query_id: "long_transactions"
-              container: "postgres"
-              min_duration_seconds: 30
-              limit: 5
-            fallback:
-              - *cnpg_mcp_long_transactions_30s
+          - *cnpg_mcp_long_transactions_30s
           - *cnpg_mcp_primary_replication
     remediation: # suggestion-only — investigate the replica; never restart the primary (forces failover)
       - action: "recover_disconnected_replica"
@@ -1225,9 +1157,8 @@ common_alerts:
       - step: 3
         title: "Read the slots live — which slot, active or not, and exactly how much WAL it holds"
         description: >-
-          Live read of pg_replication_slots and pg_stat_replication (read-only session). The
-          tunnel read runs on the alert's pod; the MCP fallback runs on whichever instance the
-          connector reaches, which is_primary reports. Interpret: slots[] lists slot_name,
+          Live read of pg_replication_slots and pg_stat_replication on the instance the
+          connection reaches, which is_primary reports. Interpret: slots[] lists slot_name,
           active, wal_status and retained_wal_bytes; the dead slot is the one with active=false
           AND large retained_wal_bytes; quote both and check it is the slot step 1 named.
           wal_status "extended" or "unreserved" => the slot is already beyond max_wal_size /
@@ -1238,15 +1169,7 @@ common_alerts:
           streaming = stalled replica; owner absent = orphan). With is_primary=false the slot
           list is a standby's mirrored copy; say so rather than reporting it as the primary's.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live replication slots with retained WAL and wal_status, plus the standbys currently streaming."
-            params:
-              engine: "postgres"
-              query_id: "replication"
-              container: "postgres"
-              limit: 10
-            fallback:
-              - *cnpg_mcp_replication
+          - *cnpg_mcp_primary_replication
     remediation: # suggestion-only — slot and replica fixes are manual psql / kubectl-cnpg actions
       - action: "recover_owner_replica"
         description: "When step 2 shows the slot's owner replica still exists (slot_owner_present = 1) but its WAL receiver is down: fix that replica, not the slot. Check its postgres logs for the streaming error; for a transient connection failure delete the pod (kubectl delete pod <owner-pod>; CNPG recreates it on the same PVC). If the logs say the requested WAL segment has already been removed, or step 3 shows wal_status 'lost', re-clone it with kubectl cnpg destroy <cluster> <ordinal> so CNPG builds a fresh replica. Once it streams again the slot reactivates and the retained WAL drains."
@@ -1508,7 +1431,9 @@ common_alerts:
       - step: 4
         title: "Name who holds the connections and what the server is busy with (live read)"
         description: >-
-          Metrics give counts; this names the owners. Live read on $pod (read-only session).
+          Metrics give counts; this names the owners. Live read on the instance the
+          connection reaches: if client_connections is far from step 1's total for $pod, or
+          is_primary does not match the pod's role, it describes another instance — say so.
           Interpret: top_clients[] groups connections by usename + application_name + datname +
           client_addr — the top row(s) are the services to name in the RCA and the escalation;
           a single client holding most connections with active≈0 is an oversized/leaking pool.
@@ -1517,28 +1442,12 @@ common_alerts:
           Lock:* dominating => contention, not load; IO:*/LWLock:* => the server is saturated.
           The second call ranks statements by total execution time since stats were last
           reset: the top one or two are where the server's time goes — quote their normalised
-          text and calls/mean_exec_ms. available=false means pg_stat_statements is not
+          text and calls/mean_exec_ms. An error naming pg_stat_statements means it is not
           installed on this server: say that statement-level attribution is not available,
           do not guess. Query literals are normalised to "?" by design.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live connection breakdown: totals vs max_connections, state mix, top clients, and active wait events."
-            params:
-              engine: "postgres"
-              query_id: "connections"
-              container: "postgres"
-              limit: 8
-            fallback:
-              - *cnpg_mcp_connections
-          - tool_id: "tool.query_db_activity"
-            description: "Heaviest statements by total execution time (pg_stat_statements), normalised."
-            params:
-              engine: "postgres"
-              query_id: "top_statements"
-              container: "postgres"
-              limit: 5
-            fallback:
-              - *cnpg_mcp_top_statements
+          - *cnpg_mcp_connections
+          - *cnpg_mcp_top_statements
     remediation: # suggestion-only — config / app-side fixes, gated
       - action: "add_or_rightsize_connection_pooler"
         description: "Primary fix when step 2 shows mostly-idle connections: front PostgreSQL with a PgBouncer Pooler CR (or right-size the app's existing pool) so a few server connections are multiplexed. Far cheaper and safer than raising max_connections."
@@ -1602,7 +1511,7 @@ common_alerts:
       - step: 2
         title: "Find what stops vacuum from freezing, and the oldest tables (live read)"
         description: >-
-          Live read on $pod in the alert's database (read-only session). The age only falls
+          Live read in the alert's database. The age only falls
           when vacuum can freeze old rows, and vacuum cannot freeze past the OLDEST snapshot
           anyone holds. Interpret xmin_horizon first — it names the blocker: oldest_backend
           (a long transaction / idle-in-transaction session: quote pid, usename,
@@ -1617,16 +1526,7 @@ common_alerts:
           finish. autovacuum="off" => that alone explains it. If this step failed, say the
           blocker could not be identified live and fall back to step 1.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live vacuum view in the alert's database: xmin horizon holders, oldest-frozen tables, running (anti-wraparound) vacuums, per-database XID/MXID age."
-            params:
-              engine: "postgres"
-              query_id: "vacuum"
-              container: "postgres"
-              database: "$datname"
-              limit: 8
-            fallback:
-              - *cnpg_mcp_vacuum
+          - *cnpg_mcp_vacuum
     remediation: # suggestion-only — every action here changes the database and needs a DBA
       - action: "remove_the_horizon_blocker"
         description: "Primary fix: clear whatever step 2 named as holding the xmin horizon — end the old session (pg_terminate_backend(<pid>) for the pid step 2 reported, after confirming with its owner), COMMIT/ROLLBACK PREPARED the abandoned prepared transaction, or drop the dead replication slot that is pinning xmin. Vacuum can only make progress once this is gone."
@@ -1788,23 +1688,16 @@ common_alerts:
       - step: 5
         title: "Name the statements behind the misses (live read)"
         description: >-
-          Live read on $pod (read-only session). Ranks statements by total execution time since
-          stats were last reset, with datname and shared_blks_read per statement. Interpret: keep
+          Live read on the instance the connection reaches. PostgreSQL keeps these statistics
+          per instance: if $pod is a replica and the primary was read, say the ranking is the
+          primary's, not $pod's. Ranks statements by total execution time since stats were last reset, with datname and shared_blks_read per statement. Interpret: keep
           the rows whose datname is the database step 1 named; the ones with the largest
           shared_blks_read relative to rows are the scans to fix — quote their normalised text,
-          calls and mean_exec_ms. available=false means pg_stat_statements is not installed: say
+          calls and mean_exec_ms. An error naming pg_stat_statements means it is not installed: say
           statement-level attribution is not available and recommend enabling it, do not guess.
           Query literals are normalised to "?" by design.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Heaviest statements by total execution time (pg_stat_statements), with database and block reads, normalised."
-            params:
-              engine: "postgres"
-              query_id: "top_statements"
-              container: "postgres"
-              limit: 5
-            fallback:
-              - *cnpg_mcp_top_statements
+          - *cnpg_mcp_top_statements
       - step: 6
         title: "Check the rest of the fleet — is this one cluster or a shared configuration gap?"
         description: >-
@@ -1891,7 +1784,7 @@ common_alerts:
       - step: 2
         title: "Name the blocking session and everything waiting behind it (live read)"
         description: >-
-          Live read on $pod (read-only session). This is the step that names the culprit. The
+          Live read on the instance the connection reaches. This is the step that names the culprit. The
           blocking_tree read lists every blocked session with blocked_by (the pids holding the
           lock), its database, client and SQL. The long_transactions read lists open transactions
           older than 30s: the pid that appears in blocked_by AND here is the blocker — quote its
@@ -1899,27 +1792,12 @@ common_alerts:
           state "idle in transaction" is an application that opened a transaction and stopped
           (leaked connection, missing commit); an "active" blocker is a long statement (often DDL
           or a bulk UPDATE) holding a lock others need. Name the table if the SQL shows it. If
-          both reads return nothing, the contention has already cleared — say so, quote step 1.
+          both reads return nothing and step 1 shows no waiting backends, the contention has
+          cleared — say so, quote step 1. If step 1 still shows waiting backends, the connection
+          reached a different instance than $pod: say the blocker was not identified.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Every blocked session with the pids blocking it, its database, client and SQL."
-            params:
-              engine: "postgres"
-              query_id: "blocking_tree"
-              container: "postgres"
-              limit: 8
-            fallback:
-              - *cnpg_mcp_blocking_tree
-          - tool_id: "tool.query_db_activity"
-            description: "Open transactions older than 30s (the candidate blockers) with pid, state, ages and SQL."
-            params:
-              engine: "postgres"
-              query_id: "long_transactions"
-              container: "postgres"
-              min_duration_seconds: 30
-              limit: 5
-            fallback:
-              - *cnpg_mcp_long_transactions_30s
+          - *cnpg_mcp_blocking_tree
+          - *cnpg_mcp_long_transactions_30s
     remediation: # suggestion-only — ending a session rolls back its work
       - action: "end_the_blocking_session"
         description: "When step 2 names an idle-in-transaction blocker: confirm with the owning team, then SELECT pg_terminate_backend(<blocker pid>) — its open transaction rolls back and every waiter proceeds. For an active blocker try pg_cancel_backend(<pid>) first."
@@ -1980,15 +1858,7 @@ common_alerts:
             description: "Postgres container logs — look for 'deadlock detected' with its DETAIL / CONTEXT lines (processes, relations, SQL)."
             params:
               tail_lines: 400
-          - tool_id: "tool.query_db_activity"
-            description: "Sessions blocked right now and who blocks them — the same contention may still be live."
-            params:
-              engine: "postgres"
-              query_id: "blocking_tree"
-              container: "postgres"
-              limit: 8
-            fallback:
-              - *cnpg_mcp_blocking_tree
+          - *cnpg_mcp_blocking_tree
     remediation: # suggestion-only — application-side fix
       - action: "fix_lock_ordering"
         description: "Make the two code paths named in step 2 lock rows/tables in the same order (e.g. sort ids before updating, SELECT ... FOR UPDATE in a fixed order), and keep the transactions short. Retrying on SQLSTATE 40P01 is a safety net, not the fix."
@@ -2064,15 +1934,6 @@ common_alerts:
                   panel: true
                   panel_title: "Replication Lag by Pod"
                   panel_id: "cnpg-replication-lag-by-pod"
-          - tool_id: "tool.query_db_activity"
-            description: "Live replication view: per-standby lag and every slot's retained WAL."
-            params:
-              engine: "postgres"
-              query_id: "replication"
-              container: "postgres"
-              limit: 10
-            fallback:
-              - *cnpg_mcp_replication
           - *cnpg_mcp_primary_replication
     remediation: # suggestion-only — dropping a slot breaks its consumer
       - action: "recover_or_drop_slot"

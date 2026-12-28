@@ -40,18 +40,14 @@ description: >-
   Dragonfly instances (an exporter sentinel for "unavailable") — never report -1 as a
   real rejected-connection count.
 
-# LIVE READS: the tool.query_db_activity steps read the alerting pod through the
-# tenant tunnel (SLOWLOG / CLIENT LIST / CONFIG / INFO). Where the integration
-# Redis tool can answer the same question, a call carries `fallback: mcp.redis.info`
-# — it runs ONLY if the tunnel read failed, and only with `target: child`, i.e.
-# when a platform routing rule (mcp.mcp_config_registry) maps this alert to the
-# MCP operator for THIS Redis instance; without a matching rule it is NOT RUN, so
-# it can never describe a different instance. Its output is labelled
-# "(fallback for tool.query_db_activity)" and is coarser (INFO counters, no
-# per-client or per-command list) — say so when it is the source.
-# SLOWLOG reads fall back to `mcp.redis.slowlog_get` (same routing rule). Unlike the
-# tunnel read it returns raw entries: argument values are NOT redacted, so the
-# RCA quotes only the command, its key and the client — never the values.
+# LIVE READS go through the MCP Redis tools (mcp.redis.info, mcp.redis.slowlog_get)
+# with `target: child`: they run only when a platform routing rule
+# (mcp.mcp_config_registry) maps this alert to the MCP operator for THIS Redis
+# instance; without a matching rule they are NOT RUN, so they never describe a
+# different instance. There is no MCP tool for CLIENT LIST or CONFIG GET, so no
+# step can name the client holding or blocking a connection; the steps say so.
+# SLOWLOG entries arrive raw: argument values are NOT redacted, so the RCA quotes
+# only the command, its key and the client — never the values.
 match_keywords:
   - redis
   - dragonfly
@@ -1041,47 +1037,25 @@ common_alerts:
                   unit: "ops/s"
                   query: 'topk(5, sum by (service.name, server.address) (rate({__name__="db.client.operation.duration_count",db.system.name="redis",server.address=~"$service.*"}[5m])))'
       - step: 3
-        title: "Name WHICH client is holding the connections (live CLIENT LIST + real limits)"
+        title: "Confirm the live connection count and limit, and narrow down who holds them"
         description: >-
-          conn_usage_pct says the pool is near maxclients but not WHO holds it. This step
-          reads CLIENT LIST and the live CONFIG on $pod through the tunnel.
-          Interpret: clients_by_ip concentrated on one IP (redis_client_concentration signal)
-          => that workload is the leak/misconfiguration source — name the IP and its client
-          name in both the RCA and the escalation; the fix belongs to that service's pool
-          settings, not to Redis. most_idle_clients showing connections idle for most of
-          their lifetime => pooled connections opened and never reused (a pool sized far
-          above need, or missing connection reuse) — the classic leak signature. Spread
-          evenly across many IPs => genuine growth in client count; the fix is raising
-          maxclients or reducing per-pod pool size fleet-wide. Use the CONFIG maxclients
-          value as the authoritative limit and note it if it differs from the metric.
+          Reads INFO clients live. Interpret: connected_clients against maxclients is the
+          authoritative usage; note it if it differs from the metric. blocked_clients > 0 =>
+          some of them are waiting on blocking commands.
+          This read has counts only: it does NOT say which client holds the connections. Use
+          redis_client_ops_per_service from step 2 for the likely callers, and call them
+          likely, not confirmed. One caller with few operations but many connections suggests a
+          leaking or oversized pool; growth spread over many callers => genuine growth, fixed by
+          raising maxclients or smaller per-pod pools. Say that naming the exact client needs
+          redis-cli CLIENT LIST on the instance.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live CLIENT LIST: connections grouped by client IP, plus the most-idle connections."
+          - tool_id: "mcp.redis.info"
+            target: "child"
+            description: "Live INFO clients: connected_clients, blocked_clients and the configured maxclients (counts only, no per-client list)."
             params:
-              engine: "redis"
-              query_id: "clients"
-              limit: 10
-            fallback:
-              - tool_id: "mcp.redis.info"
-                target: "child"
-                description: "Fallback when the tunnel read fails: INFO clients from the MCP Redis tool — counts only (connected_clients, blocked_clients, maxclients), no per-client list."
-                params:
-                  arguments:
-                    section: "clients"
-                  summary_chars: 2500
-          - tool_id: "tool.query_db_activity"
-            description: "Live CONFIG GET for the authoritative maxclients/timeout and memory policy."
-            params:
-              engine: "redis"
-              query_id: "config"
-            fallback:
-              - tool_id: "mcp.redis.info"
-                target: "child"
-                description: "Fallback when the tunnel read fails: INFO clients from the MCP Redis tool, whose maxclients is the configured limit (no other CONFIG values)."
-                params:
-                  arguments:
-                    section: "clients"
-                  summary_chars: 2500
+              arguments:
+                section: "clients"
+              summary_chars: 2500
     remediation: # suggestion-only — fix the client/pool; raising maxclients defers the problem
       - action: "fix_client_pooling_or_leak"
         description: "Primary fix: the cause is almost always client-side — add/right-size connection pooling, fix a connection leak (connections opened per request and never closed/reused), or cap the per-service pool so the sum cannot exhaust maxclients. Identify the offending service from step 2 and fix it rather than raising the limit."
@@ -1261,33 +1235,24 @@ common_alerts:
                   unit: "ops/s"
                   query: 'topk(5, sum by (service.name, server.address, db.operation.name) (rate({__name__="db.client.operation.duration_count",db.system.name="redis",server.address=~"$service.*"}[5m])))'
       - step: 3
-        title: "Name WHICH clients are blocked and on what (live CLIENT LIST)"
+        title: "Confirm clients are still blocked (live count)"
         description: >-
-          The exporter gives only a blocked_clients COUNT. This step reads CLIENT LIST
-          live on $pod through the tunnel and names the blocked connections.
-          Interpret: blocked_clients present => report each one's client name/addr, the
-          blocking command (BLPOP/BRPOP/XREAD/BZPOPMIN) and its age_s. A LARGE age_s on a
-          blocking pop is usually NORMAL — that is an idle consumer waiting for work, not a
-          fault; say so rather than escalating it. The real problem is blocked clients
-          combined with a growing queue or with slow commands from step 2, i.e. consumers
-          waiting while the producer or the server is stalled. blocked_client_count high but
-          all from one client name/IP => a single consumer group is over-subscribed; name it.
-          Empty => the blocking cleared between the alert and this read; say so.
+          Reads INFO clients live. Interpret: blocked_clients = 0 => the blocking cleared
+          between the alert and this read; say so. blocked_clients > 0 => clients are waiting on
+          blocking commands (BLPOP/BRPOP/XREAD/BZPOPMIN). That is usually NORMAL — idle
+          consumers waiting for work, not a fault; say so rather than escalating it. The real
+          problem is blocked clients combined with a growing queue or with slow commands from
+          step 2, i.e. consumers waiting while the producer or the server is stalled.
+          This read has counts only: it cannot name the blocked clients or their commands. Say
+          that needs redis-cli CLIENT LIST on the instance; do not guess a name.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live CLIENT LIST: per-connection command, age, idle time and address, with blocked clients extracted."
+          - tool_id: "mcp.redis.info"
+            target: "child"
+            description: "Live INFO clients: connected_clients, blocked_clients and the configured maxclients (counts only, no per-client list)."
             params:
-              engine: "redis"
-              query_id: "clients"
-              limit: 10
-            fallback:
-              - tool_id: "mcp.redis.info"
-                target: "child"
-                description: "Fallback when the tunnel read fails: INFO clients from the MCP Redis tool — counts only (connected_clients, blocked_clients, maxclients), no per-client list."
-                params:
-                  arguments:
-                    section: "clients"
-                  summary_chars: 2500
+              arguments:
+                section: "clients"
+              summary_chars: 2500
     remediation: # suggestion-only
       - action: "address_consumer_or_downstream_slowness"
         description: "When step 2 shows blocked clients rising with slow commands or a dropped processing rate: the consumers are stuck — investigate the downstream dependency they call after popping work, a poison message, or far too few producers for the waiters. Scale/fix the consumers or unblock the dependency."
@@ -1403,54 +1368,37 @@ common_alerts:
       - step: 3
         title: "Read the ACTUAL slow commands from the server's slowlog (names the command, key and client)"
         description: >-
-          This step reads SLOWLOG live on $pod through the tunnel — it is the only
-          source of the exact command, its key and the client that issued it (no
-          exporter metric carries any of them). Report `slowest` and
-          `repeated_commands` VERBATIM; never invent or paraphrase a command, and
-          never infer one from the OBI operation names alone.
-          Interpret: entries present => name the worst command, its key, its
-          duration_ms and its client_addr, then map that command to the known
-          expensive shapes (KEYS/SMEMBERS/HGETALL/broad ZRANGEBYSCORE/Lua) and
-          recommend the specific fix for THAT command. repeated_commands with a
-          high count => the same command shape is firing repeatedly (a hot loop or
-          poll), which is more actionable than a single outlier — lead with it.
-          slow_commands_by_client_ip concentrated on one IP => attribute the load to
-          the workload at that IP and name it in the escalation. redis_slowlog_monitoring_only
-          => EVERY slow entry was monitoring traffic (typically the exporter's own
-          `INFO ALL` scrape, which is genuinely slow on Dragonfly): say plainly that
-          no slow APPLICATION command was found and that the alert reflects
-          monitoring overhead — do NOT blame an application. Empty slowlog => the
-          entries aged out of the buffer; say so and rely on step 1/2 metrics.
-          Note: argument VALUES are redacted to "?" by design (slowlog carries raw
-          payloads); the command and its first key are preserved, so describe the
-          command shape and key, and do not claim to know the values.
-          If the tunnel read failed (no tunnel on this cluster, no redis-cli in the
-          container, AUTH required, pod gone), the MCP slow log fallback runs instead —
-          its output is marked "(fallback for tool.query_db_activity)" and is the raw
-          SLOWLOG list: read the command name, first key, duration and client address
-          from each entry and derive the worst command and the repeated command shapes
-          yourself, quoting them verbatim; argument values are NOT redacted there, so
-          never repeat them. If both reads failed or the fallback was NOT RUN (no
-          routing rule for this instance), say the exact command could not be read and
-          fall back to metrics.
+          This step reads SLOWLOG live — it is the only source of the exact command, its key
+          and the client that issued it (no exporter metric carries any of them). Quote the
+          command name and first key VERBATIM; never invent or paraphrase a command, and never
+          infer one from the OBI operation names alone. Argument values arrive UNREDACTED:
+          never repeat them.
+          Interpret: entries present => name the worst command (largest duration_us), its key
+          and its client, then map that command to the known expensive shapes
+          (KEYS/SMEMBERS/HGETALL/broad ZRANGEBYSCORE/Lua) and recommend the specific fix for
+          THAT command. The same command and key shape in several rows => a hot loop or poll,
+          which is more actionable than a single outlier — lead with it. Rows concentrated on
+          one client IP => attribute the load to the workload at that IP and name it in the
+          escalation. ONLY monitoring commands (typically the exporter's own `INFO ALL` scrape,
+          which is genuinely slow on Dragonfly) => say plainly that no slow APPLICATION command
+          was found and that the alert reflects monitoring overhead — do NOT blame an
+          application. 0 results => the entries aged out of the buffer; say so and rely on step
+          1/2 metrics. If the read failed or was NOT RUN (no routing rule for this instance),
+          say the exact command could not be read and fall back to metrics.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live SLOWLOG GET on the alerting Redis/Dragonfly pod: command, key, duration, and the client that issued it."
+          - tool_id: "mcp.redis.slowlog_get"
+            target: "child"
+            description: "Live SLOWLOG GET, 20 newest entries, one row each: command with its arguments, duration in microseconds, and the client. Argument values are unredacted: quote only the command and key."
             params:
-              engine: "redis"
-              query_id: "slowlog"
-              limit: 10
-            fallback:
-              - tool_id: "mcp.redis.slowlog_get"
-                target: "child"
-                description: "Fallback when the tunnel read fails: SLOWLOG GET from the MCP Redis tool (20 newest entries) — command, key, duration and client; argument values arrive unredacted, quote only the command and key."
-                params:
-                  arguments:
-                    count: 20
-                  summary_chars: 4000
+              arguments:
+                count: 20
+              rows: "[*]"
+              fields: ["command", "duration_us=durationMicroseconds", "client=clientAddress", "client_name=clientName"]
+              max_rows: 20
+              summary_chars: 4000
     remediation: # suggestion-only
       - action: "optimize_slow_commands"
-        description: "Fix the exact commands step 3 named (quote them in the action — command, key and client IP): replace KEYS with SCAN, avoid large HGETALL/SMEMBERS/ZRANGE on big collections (paginate), break up big keys, and review long Lua scripts. Start with the highest-count entry in repeated_commands, not the single slowest outlier."
+        description: "Fix the exact commands step 3 named (quote them in the action — command, key and client IP): replace KEYS with SCAN, avoid large HGETALL/SMEMBERS/ZRANGE on big collections (paginate), break up big keys, and review long Lua scripts. Start with the command shape that repeats most, not the single slowest outlier."
         tool_id: ""
         requires_approval: true
       - action: "relieve_load_or_shard"
@@ -1543,24 +1491,20 @@ common_alerts:
           Same live SLOWLOG read as RedisSlowLogGrowing step 3, the only source of the exact command, key
           and client. On Dragonfly the entry ids come from different threads and are not in order: ignore
           the ids and read the commands, durations and clients. Report the worst command and the most
-          repeated command shape VERBATIM (argument values are redacted to "?" by design); never invent a
-          command. If the slowlog shows nothing for the alerting command, the slowlog threshold
+          repeated command shape VERBATIM, but never repeat argument values (they arrive unredacted); never
+          invent a command. If the slowlog shows nothing for the alerting command, the slowlog threshold
           (slowlog-log-slower-than) may be set above 10ms or disabled — say so and rely on steps 1–2.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live SLOWLOG GET on the alerting Redis/Dragonfly pod: command, key, duration, and the client that issued it."
+          - tool_id: "mcp.redis.slowlog_get"
+            target: "child"
+            description: "Live SLOWLOG GET, 20 newest entries, one row each: command with its arguments, duration in microseconds, and the client. Argument values are unredacted: quote only the command and key."
             params:
-              engine: "redis"
-              query_id: "slowlog"
-              limit: 10
-            fallback:
-              - tool_id: "mcp.redis.slowlog_get"
-                target: "child"
-                description: "Fallback when the tunnel read fails: SLOWLOG GET from the MCP Redis tool (20 newest entries) — command, key, duration and client; argument values arrive unredacted, quote only the command and key."
-                params:
-                  arguments:
-                    count: 20
-                  summary_chars: 4000
+              arguments:
+                count: 20
+              rows: "[*]"
+              fields: ["command", "duration_us=durationMicroseconds", "client=clientAddress", "client_name=clientName"]
+              max_rows: 20
+              summary_chars: 4000
     remediation: # suggestion-only
       - action: "optimize_slow_command"
         description: "Fix the command steps 1 and 3 named (quote the command and key): paginate big HGETALL/SMEMBERS/ZRANGE/LRANGE reads (HSCAN/SSCAN/ZSCAN or bounded ranges), split big keys, replace KEYS with SCAN, and shorten Lua scripts and large MULTI/EXEC blocks."
@@ -1662,48 +1606,37 @@ common_alerts:
         title: "Attribute the CPU to specific commands (per-command stats + slowlog, read live)"
         description: >-
           Metrics prove CPU is saturated but cannot say WHICH commands consume it.
-          This step reads INFO commandstats and SLOWLOG live on $pod through the tunnel.
-          Report the named commands VERBATIM.
-          Interpret: top_by_total_time names the command consuming the most cumulative
+          This step reads INFO commandstats and SLOWLOG live.
+          Report the named commands VERBATIM, never their argument values.
+          Interpret: the command with the largest usec consumes the most cumulative
           server time — that is where the CPU actually goes; if it is a high-volume cheap
           command (GET/SET with a small usec_per_call), the cause is VOLUME and the fix is
-          capacity/caching/pipelining, not command optimisation. top_by_usec_per_call names
+          capacity/caching/pipelining, not command optimisation. The largest usec_per_call marks
           the individually expensive commands (KEYS, big HGETALL/ZRANGE, Lua) — if one of
           these also has meaningful call volume, THAT is the optimisation target and the fix
-          is a code change, not more CPU. The two lists disagreeing is the key diagnostic:
+          is a code change, not more CPU. The two rankings disagreeing is the key diagnostic:
           expensive-per-call + low volume = a specific bad query path; cheap-per-call + huge
           volume = genuine load. Cross-check against the slowlog entries for the exact keys
           and clients. If commandstats is unavailable on this build, say so and lean on the
           slowlog plus the OBI operation breakdown.
         tool_calls:
-          - tool_id: "tool.query_db_activity"
-            description: "Live INFO commandstats: per-command calls, usec_per_call and cumulative time."
+          - tool_id: "mcp.redis.info"
+            target: "child"
+            description: "Live INFO commandstats: calls, cumulative usec and usec_per_call for each command."
             params:
-              engine: "redis"
-              query_id: "commandstats"
-              limit: 5
-            fallback:
-              - tool_id: "mcp.redis.info"
-                target: "child"
-                description: "Fallback when the tunnel read fails: INFO commandstats from the MCP Redis tool (raw per-command calls / usec_per_call)."
-                params:
-                  arguments:
-                    section: "commandstats"
-                  summary_chars: 2500
-          - tool_id: "tool.query_db_activity"
-            description: "Live SLOWLOG GET for the exact expensive commands and their keys/clients."
+              arguments:
+                section: "commandstats"
+              summary_chars: 4000
+          - tool_id: "mcp.redis.slowlog_get"
+            target: "child"
+            description: "Live SLOWLOG GET, 20 newest entries, one row each: command with its arguments, duration in microseconds, and the client. Argument values are unredacted: quote only the command and key."
             params:
-              engine: "redis"
-              query_id: "slowlog"
-              limit: 10
-            fallback:
-              - tool_id: "mcp.redis.slowlog_get"
-                target: "child"
-                description: "Fallback when the tunnel read fails: SLOWLOG GET from the MCP Redis tool — the exact expensive commands, keys and clients (quote only the command and key, never argument values)."
-                params:
-                  arguments:
-                    count: 20
-                  summary_chars: 4000
+              arguments:
+                count: 20
+              rows: "[*]"
+              fields: ["command", "duration_us=durationMicroseconds", "client=clientAddress", "client_name=clientName"]
+              max_rows: 20
+              summary_chars: 4000
     remediation: # suggestion-only
       - action: "optimize_or_shard_for_cpu"
         description: "When step 1 shows expensive commands (high avg duration / slowlog): optimise them (SCAN over KEYS, paginate big-collection reads, trim Lua) per the slowlog. When it shows a genuine traffic spike: add read replicas for read-heavy load or shard the keyspace — Redis cannot use more than one core for the command loop, so vertical CPU alone won't help."
@@ -1730,4 +1663,4 @@ escalation: >-
 follow_up:
   - "Several alerts (RedisMissingBackup, RedisRDBSaveError, RedisAOFRewriteRunningLong, RedisMemoryFragmentationHigh, RedisReplicationBroken internals) depend on INFO fields the Dragonfly-backed instances do not export — where a value is n/a for $service, confirm it from the Dragonfly pod / CLI rather than treating absence as zero."
   - "RedisMissingMaster / RedisTooManyMasters use a cluster-wide master count that is ambiguous across independent standalone instances — re-scope those rules per instance group so the benign multi-standalone case stops firing."
-  - "Exact slow command/key, blocked client identity, and per-command CPU need SLOWLOG GET / CLIENT LIST / LATENCY against the instance — out of scope for the exporter; named approximately via OBI operation breakdowns until a Redis CLI diagnostic tool exists."
+  - "The client holding or blocking connections needs redis-cli CLIENT LIST on the instance: neither the exporter nor the MCP Redis tools list clients. The exact slow command and per-command CPU come from the MCP Redis tools, only where a routing rule maps the instance."
