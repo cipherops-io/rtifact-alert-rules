@@ -76,6 +76,7 @@
 | `CNPGClusterReplicationSlotWALRetainedCritical` | critical | P1 | 5m | cause | `cnpg_pg_replication_slots_pg_wal_lsn_diff > 10737418240` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterReplicaWALReceiverDown` | critical | P1 | 2m | symptom | `(cnpg_pg_replication_in_recovery == 1) and on (cnpg_cluster, namespace, pod) (c…` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterBackupOverdue` | warning | P2 | 5m | cause | `(time() - cnpg_collector_last_available_backup_timestamp > 86400) and (cnpg_col…` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
+| `CNPGClusterNeverBackedUp` | warning | P2 | 15m | cause | `( cnpg_collector_last_available_backup_timestamp == 0 and cnpg_collector_last_a…` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterLastBackupFailed` | critical | P1 | 5m | symptom | `( barman_cloud_cloudnative_pg_io_last_failed_backup_timestamp > barman_cloud_cl…` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterManualSwitchoverRequired` | critical | P1 | 1m | symptom | `cnpg_collector_manual_switchover_required > 0` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
 | `CNPGClusterFenced` | critical | P1 | 1m | symptom | `cnpg_collector_fencing_on > 0` | [cnpg.yaml](runbooks/databases/cnpg.yaml) |
@@ -557,4 +558,4 @@
 
 ---
 
-_369 alerts across 31 files in 8 categories._
+_370 alerts across 31 files in 8 categories._

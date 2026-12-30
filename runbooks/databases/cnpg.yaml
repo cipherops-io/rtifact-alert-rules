@@ -2096,6 +2096,7 @@ common_alerts:
       [
         "CNPGClusterLastBackupFailed",
         "CNPGClusterBackupOverdue",
+        "CNPGClusterNeverBackedUp",
         "backup failed",
         "failed backup",
         "backup overdue",
@@ -2107,7 +2108,11 @@ common_alerts:
         title: "Establish the backup timeline and whether WAL archiving still works"
         description: >-
           CNPGClusterLastBackupFailed: a failed backup is newer than the last good one.
-          CNPGClusterBackupOverdue: the last good backup is more than 24h old. Clusters on the
+          CNPGClusterBackupOverdue: the last good backup is more than 24h old.
+          CNPGClusterNeverBackedUp: there has never been a good backup (the timestamp is 0, so the
+          queries below return no value) — check spec.backup / spec.plugins of the Cluster and that a
+          ScheduledBackup exists; without a backup configuration "archived" WAL is not stored
+          anywhere either. Clusters on the
           Barman Cloud plugin report barman_cloud_* metrics; older clusters report cnpg_collector_*
           — use whichever has values and say which. Quote the age of the last good backup in hours
           and when the last failure happened. Interpret: last failure newer than last success =>
