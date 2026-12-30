@@ -220,3 +220,134 @@ tests:
       - eval_time: 12m
         alertname: CNPGClusterDeadReplicationSlot
         exp_alerts: []
+
+  # ============================================================
+  # CNPGClusterNeverBackedUp: positive — no backup for over a day.
+  # Fires once, for the primary, not for the standby.
+  # ============================================================
+  - interval: 5m
+    input_series:
+      - series: 'cnpg_collector_last_available_backup_timestamp{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+      - series: 'cnpg_pg_replication_in_recovery{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+      - series: 'cnpg_collector_last_available_backup_timestamp{namespace="db",pod="prod-pg-2"}'
+        values: '0x400'
+      - series: 'cnpg_pg_replication_in_recovery{namespace="db",pod="prod-pg-2"}'
+        values: '1x400'
+    alert_rule_test:
+      - eval_time: 25h
+        alertname: CNPGClusterNeverBackedUp
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              notify_every: "12h"
+              tech_stack: cnpg
+              signal: cause
+              category: data
+              runbook: runbooks/databases/cnpg.yaml
+              query: |
+                (
+                  cnpg_collector_last_available_backup_timestamp == 0
+                  and cnpg_collector_last_available_backup_timestamp offset 1d == 0
+                )
+                and on (namespace, pod) cnpg_pg_replication_in_recovery == 0
+                unless on (namespace, pod) barman_cloud_cloudnative_pg_io_last_available_backup_timestamp > 0
+              cnpg_cluster: prod-pg
+              namespace: db
+              pod: prod-pg-1
+            exp_annotations:
+              summary: "CloudNativePG cluster has never been backed up"
+              description: "CNPG cluster  (namespace db) reports no successful backup at all, and it has been running for more than a day. If its data is lost, CloudNativePG has nothing to restore from. Check that the cluster has a backup configuration and a ScheduledBackup."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/cnpg.yaml#cnpgclusterneverbackedup"
+
+  # ============================================================
+  # CNPGClusterNeverBackedUp: negative — the cluster is younger than a day.
+  # ============================================================
+  - interval: 5m
+    input_series:
+      - series: 'cnpg_collector_last_available_backup_timestamp{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+      - series: 'cnpg_pg_replication_in_recovery{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+      - series: 'cnpg_collector_last_available_backup_timestamp{namespace="db",pod="prod-pg-2"}'
+        values: '0x400'
+      - series: 'cnpg_pg_replication_in_recovery{namespace="db",pod="prod-pg-2"}'
+        values: '1x400'
+    alert_rule_test:
+      - eval_time: 20h
+        alertname: CNPGClusterNeverBackedUp
+        exp_alerts: []
+
+  # ============================================================
+  # CNPGClusterNeverBackedUp: negative — the first backup has been taken.
+  # ============================================================
+  - interval: 5m
+    input_series:
+      - series: 'cnpg_collector_last_available_backup_timestamp{namespace="db",pod="prod-pg-1"}'
+        values: '0x290 1700000000x110'
+      - series: 'cnpg_pg_replication_in_recovery{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: CNPGClusterNeverBackedUp
+        exp_alerts: []
+
+  # ============================================================
+  # CNPGClusterNeverBackedUp: negative — backed up by the Barman Cloud
+  # plugin, which leaves the legacy metric at 0.
+  # ============================================================
+  - interval: 5m
+    input_series:
+      - series: 'cnpg_collector_last_available_backup_timestamp{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+      - series: 'cnpg_pg_replication_in_recovery{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+      - series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="db",pod="prod-pg-1"}'
+        values: '1700000000x400'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: CNPGClusterNeverBackedUp
+        exp_alerts: []
+
+  # ============================================================
+  # CNPGClusterNeverBackedUp: positive — the plugin is there, but it has
+  # never made a backup.
+  # ============================================================
+  - interval: 5m
+    input_series:
+      - series: 'cnpg_collector_last_available_backup_timestamp{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+      - series: 'cnpg_pg_replication_in_recovery{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+      - series: 'barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="db",pod="prod-pg-1"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: CNPGClusterNeverBackedUp
+        exp_alerts:
+          - exp_labels:
+              sourceType: metric
+              severity: warning
+              priority: P2
+              notify_every: "12h"
+              tech_stack: cnpg
+              signal: cause
+              category: data
+              runbook: runbooks/databases/cnpg.yaml
+              query: |
+                (
+                  cnpg_collector_last_available_backup_timestamp == 0
+                  and cnpg_collector_last_available_backup_timestamp offset 1d == 0
+                )
+                and on (namespace, pod) cnpg_pg_replication_in_recovery == 0
+                unless on (namespace, pod) barman_cloud_cloudnative_pg_io_last_available_backup_timestamp > 0
+              cnpg_cluster: prod-pg
+              namespace: db
+              pod: prod-pg-1
+            exp_annotations:
+              summary: "CloudNativePG cluster has never been backed up"
+              description: "CNPG cluster  (namespace db) reports no successful backup at all, and it has been running for more than a day. If its data is lost, CloudNativePG has nothing to restore from. Check that the cluster has a backup configuration and a ScheduledBackup."
+              runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/cnpg.yaml#cnpgclusterneverbackedup"

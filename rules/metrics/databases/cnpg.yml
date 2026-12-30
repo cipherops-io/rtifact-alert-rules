@@ -437,6 +437,39 @@ groups:
           description: "CNPG cluster {{ $labels.cnpg_cluster }} (namespace {{ $labels.namespace }}) last available backup, as reported by pod {{ $labels.pod }}, is {{ $value | humanizeDuration }} old."
           runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/cnpg.yaml#cnpgclusterbackupoverdue"
 
+      # CNPGClusterBackupOverdue needs an older backup, so it never fires when there has been none at all.
+      # Primary only: one alert per cluster. The 1d offset gives a new cluster a day for its first backup.
+      - alert: CNPGClusterNeverBackedUp
+        expr: |
+          (
+            cnpg_collector_last_available_backup_timestamp == 0
+            and cnpg_collector_last_available_backup_timestamp offset 1d == 0
+          )
+          and on (namespace, pod) cnpg_pg_replication_in_recovery == 0
+          unless on (namespace, pod) barman_cloud_cloudnative_pg_io_last_available_backup_timestamp > 0
+        for: 15m
+        labels:
+          sourceType: metric
+          cnpg_cluster: '{{ reReplaceAll "-[0-9]+$" "" $labels.pod }}'
+          severity: warning
+          priority: P2
+          notify_every: "12h"
+          tech_stack: cnpg
+          signal: cause
+          category: data
+          runbook: runbooks/databases/cnpg.yaml
+          query: |
+            (
+              cnpg_collector_last_available_backup_timestamp == 0
+              and cnpg_collector_last_available_backup_timestamp offset 1d == 0
+            )
+            and on (namespace, pod) cnpg_pg_replication_in_recovery == 0
+            unless on (namespace, pod) barman_cloud_cloudnative_pg_io_last_available_backup_timestamp > 0
+        annotations:
+          summary: "CloudNativePG cluster has never been backed up"
+          description: "CNPG cluster {{ $labels.cnpg_cluster }} (namespace {{ $labels.namespace }}) reports no successful backup at all, and it has been running for more than a day. If its data is lost, CloudNativePG has nothing to restore from. Check that the cluster has a backup configuration and a ScheduledBackup."
+          runbook_url: "https://github.com/cipherops-io/rtifact-alert-rules/blob/main/runbooks/databases/cnpg.yaml#cnpgclusterneverbackedup"
+
       - alert: CNPGClusterLastBackupFailed
         expr: |
           (
